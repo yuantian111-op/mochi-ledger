@@ -1,0 +1,455 @@
+package com.mochi.ledger.domain.dedup
+
+import com.mochi.ledger.domain.classify.ClassifyEngine
+import com.mochi.ledger.domain.model.CategoryModel
+import com.mochi.ledger.domain.model.CategoryRuleModel
+import com.mochi.ledger.domain.model.Channel
+import com.mochi.ledger.domain.model.SourceType
+import com.mochi.ledger.domain.model.TxConfidence
+import com.mochi.ledger.domain.model.TxModel
+import com.mochi.ledger.domain.model.TxStatus
+import com.mochi.ledger.domain.model.TxType
+import com.mochi.ledger.parser.InternalKeywords
+import com.mochi.ledger.parser.NotificationParser
+import com.mochi.ledger.parser.ParseResult
+import com.mochi.ledger.parser.ParsedKind
+import com.mochi.ledger.parser.ParsedTx
+import java.security.MessageDigest
+import kotlin.math.abs
+
+data class IngestInput(
+    val sourceType: SourceType,
+    val packageName: String,
+    val notifKey: String? = null,
+    val rawTitle: String,
+    val rawContent: String,
+    val capturedAt: Long,
+    val postTime: Long? = null,
+    val preParsed: ParsedTx? = null,             // CSV 已结构化解析（不走正则）
+    val csvIsInternal: Boolean = false,          // CSV 中性交易
+    val csvOrderNo: String? = null,              // CSV 官方单号（不走通知正则提取）
+    val explicitRefundParentOrderNo: String? = null, // 合成退款行指定原单单号（如支付宝 :REFUND）
+    val rawHash: String = computeRawHash(packageName, rawTitle, rawContent),
+    val forcePending: Boolean = false            // 截图 OCR 等低可信来源：新建的交易一律置为「待确认」，且不覆盖已有记录状态
+) {
+    companion object {
+        fun computeRawHash(packageName: String, title: String, content: String): String {
+            val norm = "${packageName}|${title.trim().replace(Regex("\\s+"), " ")}|${content.trim().replace(Regex("\\s+"), " ")}"
+            val bytes = MessageDigest.getInstance("SHA-256").digest(norm.toByteArray(Charsets.UTF_8))
+            return bytes.joinToString("") { "%02x".format(it) }
+        }
+    }
+}
+
+data class DedupContext(
+    val candidates: List<TxModel>,                 // 窗口内候选交易（含 mergedSourceTypes 已关联来源）
+    val existingByOrderNo: Map<String, TxModel>,    // 相关 order_no 已存在的记录（含本批刚落库的）
+    val duplicateContentHashesInWindow: Int,       // [t-3000, t] 已落库相同 raw_hash 的其它行数
+    val duplicateLinkedTxId: Long? = null,         // 重复内容已关联的 transactions.id（用于溯源）
+    val sameKeyContentHashes24h: Set<String>,       // 同 notif_key 最近 24h 的 raw_hash 集合
+    val tombstoneHit: Boolean = false,
+    val tombstoneTargetTxId: Long? = null,
+    val refundTotalsByParent: Map<Long, Long> = emptyMap(),
+    val matchedTxIdsInBatch: MutableSet<Long> = mutableSetOf(), // CSV 单次导入严格 1:1 核销
+    val categories: List<CategoryModel>,
+    val rules: List<CategoryRuleModel>,
+    val internalKeywords: InternalKeywords,
+    val salaryEnabled: Boolean = false,
+    val salaryAutoDetect: Boolean = true,
+    val salaryKeywords: Set<String> = setOf("工资", "薪资", "代发", "薪酬"),
+    val salaryMinCents: Long = 0L
+)
+
+sealed class DedupResult {
+    data class Ignore(val reason: String, val linkedTxId: Long? = null) : DedupResult()
+    data class Unparsed(val reason: String) : DedupResult()
+    data class Create(val tx: TxModel) : DedupResult()
+    data class Merge(val targetId: Long, val updatedTx: TxModel, val filledFields: List<String>) : DedupResult()
+}
+
+object DedupEngine {
+    private const val L1_WINDOW_MS = 3_000L
+    private const val RT_MERGE_WINDOW_MS = 180_000L
+    private const val CSV_MERGE_WINDOW_MS = 600_000L
+    private const val REFUND_LOOKBACK_MS = 7L * 24 * 3600 * 1000
+
+    private val GENERIC_MERCHANTS = setOf(
+        "微信支付", "支付宝", "财付通", "商户", "消费", "扣款", "银联", "快捷支付", "银行", "微信交易", "支付宝交易", "银行卡交易"
+    )
+
+    fun evaluate(input: IngestInput, ctx: DedupContext, parser: NotificationParser): DedupResult {
+        // 1. 墓碑优先（防删除/合并/忽略后回潮）
+        if (ctx.tombstoneHit) {
+            return DedupResult.Ignore("TOMBSTONE", ctx.tombstoneTargetTxId)
+        }
+
+        // 2. L1 瞬时/同 Key 防抖（仅实时通知与短信；CSV 明细按单号幂等，不拦同店同额真实两笔）
+        if (!input.sourceType.isCsv && input.sourceType != SourceType.MANUAL) {
+            if (input.notifKey != null && ctx.sameKeyContentHashes24h.contains(input.rawHash)) {
+                return DedupResult.Ignore("DUPLICATE_NOTIF_KEY_24H", ctx.duplicateLinkedTxId)
+            }
+            if (ctx.duplicateContentHashesInWindow > 0) {
+                return DedupResult.Ignore("DUPLICATE_3S_WINDOW", ctx.duplicateLinkedTxId)
+            }
+        }
+
+        // 3. 解析
+        val parsed: ParsedTx
+        val csvKindOverride: ParsedKind?
+        if (input.preParsed != null) {
+            parsed = input.preParsed
+            csvKindOverride = input.preParsed.kind
+        } else {
+            when (val r = parser.parse(input.packageName, input.rawTitle, input.rawContent, input.postTime, input.capturedAt)) {
+                is ParseResult.Fail -> return DedupResult.Unparsed(r.reason)
+                is ParseResult.Ok -> {
+                    parsed = r.tx
+                    csvKindOverride = r.tx.kind
+                }
+            }
+        }
+
+        val orderNo = cleanOrderNo(input.csvOrderNo ?: parsed.orderNo)
+
+        // 4. order_no 精确幂等：命中即跳过（关联到已有记录 id），绝不重复新建或覆盖金额
+        if (orderNo != null) {
+            val existing = ctx.existingByOrderNo[orderNo]
+            if (existing != null) {
+                return DedupResult.Ignore("DUPLICATE_ORDER_NO", existing.id)
+            }
+        }
+
+        // 5. L4 交易性质定性
+        val searchText = "${input.rawTitle} ${input.rawContent} ${parsed.merchant.orEmpty()}"
+        val isInternal = input.csvIsInternal || (input.preParsed == null && ctx.internalKeywords.isInternal(searchText)) ||
+            (input.preParsed != null && ctx.internalKeywords.isInternal("${parsed.merchant.orEmpty()} ${input.noteSuffix()}"))
+
+        val defaultChannel = input.sourceType.mainChannel()
+        val merchant = normalizeDisplayMerchant(parsed.merchant, defaultChannel)
+        val occurredAt = parsed.occurredAt
+
+        val baseTx: TxModel
+        when {
+            isInternal -> {
+                baseTx = TxModel(
+                    amountCents = parsed.amountCents,
+                    type = TxType.EXCLUDED,
+                    categoryId = null,
+                    merchant = merchant,
+                    channel = defaultChannel,
+                    payMethod = parsed.payMethod,
+                    occurredAt = occurredAt,
+                    orderNo = orderNo,
+                    confidence = TxConfidence.HIGH,
+                    status = TxStatus.CONFIRMED
+                )
+            }
+            csvKindOverride == ParsedKind.REFUND || parsed.kind == ParsedKind.REFUND -> {
+                baseTx = buildRefundTx(input, ctx, parsed, merchant, orderNo, defaultChannel)
+            }
+            csvKindOverride == ParsedKind.INCOME || parsed.kind == ParsedKind.INCOME -> {
+                val isSalary = isSalaryIncome(input, searchText, parsed.amountCents, ctx)
+                val catResult = if (isSalary) {
+                    val salaryCat = ctx.categories.firstOrNull { it.type == TxType.INCOME && it.name == "工资薪资" }
+                        ?: ctx.categories.firstOrNull { it.type == TxType.INCOME }
+                    com.mochi.ledger.domain.classify.ClassifyResult(
+                        salaryCat?.id ?: ctx.categories.first().id, "HIGH", "CONFIRMED", null
+                    )
+                } else {
+                    ClassifyEngine.classify(merchant, TxType.INCOME, occurredAt, ctx.categories, ctx.rules, rawContext = input.rawContent)
+                }
+                baseTx = TxModel(
+                    amountCents = parsed.amountCents,
+                    type = TxType.INCOME,
+                    isSalary = isSalary,
+                    categoryId = catResult.categoryId,
+                    merchant = merchant,
+                    channel = defaultChannel,
+                    payMethod = parsed.payMethod,
+                    occurredAt = occurredAt,
+                    orderNo = orderNo,
+                    confidence = TxConfidence.valueOf(catResult.confidence),
+                    status = TxStatus.valueOf(catResult.status)
+                )
+            }
+            else -> {
+                val catResult = ClassifyEngine.classify(merchant, TxType.EXPENSE, occurredAt, ctx.categories, ctx.rules, rawContext = input.rawContent)
+                baseTx = TxModel(
+                    amountCents = parsed.amountCents,
+                    type = TxType.EXPENSE,
+                    isSalary = false,
+                    categoryId = catResult.categoryId,
+                    merchant = merchant,
+                    channel = defaultChannel,
+                    payMethod = parsed.payMethod,
+                    occurredAt = occurredAt,
+                    orderNo = orderNo,
+                    confidence = TxConfidence.valueOf(catResult.confidence),
+                    status = TxStatus.valueOf(catResult.status)
+                )
+            }
+        }
+
+        // 统一为新建交易写入初始来源集合（入库与候选匹配都依赖该字段）
+        val forced = if (input.forcePending) baseTx.copy(status = TxStatus.PENDING, confidence = TxConfidence.LOW) else baseTx
+        val seededTx = forced.copy(mergedSourceTypes = setOf(input.sourceType))
+
+        // 待确认退款不参与模糊自动合并（防止把不同退款或普通收入并到一起）
+        if (seededTx.isPendingRefund) {
+            return DedupResult.Create(seededTx)
+        }
+
+        // 6. L2 / L3 统一跨源候选匹配合并
+        val candidates = matchingCandidates(seededTx, input.sourceType, ctx)
+        if (!input.sourceType.isCsv && candidates.size > 1 && isGenericMerchant(seededTx.merchant) &&
+            candidates.map { merchantCore(it.merchant) }.distinct().size > 1) {
+            return DedupResult.Unparsed("AMBIGUOUS_SAME_AMOUNT")
+        }
+        val matched = candidates.firstOrNull()
+        return if (matched != null) {
+            ctx.matchedTxIdsInBatch.add(matched.id)
+            val (merged, filled) = buildMergedTx(matched, seededTx, input.sourceType)
+            val updated = if ("merchant" in filled && !matched.userEdited && !input.forcePending &&
+                matched.status == TxStatus.PENDING && matched.type == TxType.EXPENSE && !matched.isRefundOffset) {
+                val cls = ClassifyEngine.classify(merged.merchant, merged.type, merged.occurredAt, ctx.categories, ctx.rules)
+                if (cls.confidence == "HIGH") merged.copy(categoryId = cls.categoryId,
+                    status = TxStatus.CONFIRMED, confidence = TxConfidence.HIGH) else merged
+            } else merged
+            DedupResult.Merge(matched.id, updated, filled)
+        } else {
+            DedupResult.Create(seededTx)
+        }
+    }
+
+    private fun IngestInput.noteSuffix(): String = rawContent.take(300)
+
+    private fun buildRefundTx(
+        input: IngestInput,
+        ctx: DedupContext,
+        parsed: ParsedTx,
+        merchant: String,
+        orderNo: String?,
+        defaultChannel: Channel
+    ): TxModel {
+        val amount = parsed.amountCents
+        // 第一优先：明确指定原单单号（CSV 行内退款），不受 7 天限制
+        val explicitParent = input.explicitRefundParentOrderNo?.let { parentNo ->
+            ctx.candidates.firstOrNull { it.orderNo == parentNo && it.type == TxType.EXPENSE }
+        }
+        val parent = if (explicitParent != null) {
+            val refunded = ctx.refundTotalsByParent[explicitParent.id] ?: 0L
+            if (explicitParent.amountCents - refunded >= amount) explicitParent else null
+        } else {
+            ctx.candidates.filter { c ->
+                c.type == TxType.EXPENSE &&
+                    c.occurredAt in (parsed.occurredAt - REFUND_LOOKBACK_MS)..(parsed.occurredAt + 86_400_000L) &&
+                    ((c.amountCents - (ctx.refundTotalsByParent[c.id] ?: 0L)) >= amount) &&
+                    merchantCompatible(c.merchant, merchant)
+            }.sortedWith(
+                compareByDescending<TxModel> { it.channel == defaultChannel }
+                    .thenByDescending { merchantCore(it.merchant) == merchantCore(merchant) }
+                    .thenBy { abs(it.occurredAt - parsed.occurredAt) }
+            ).firstOrNull()
+        }
+
+        if (parent != null) {
+            return TxModel(
+                amountCents = amount,
+                type = TxType.INCOME,
+                refundOfTxId = parent.id,
+                isPendingRefund = false,
+                categoryId = parent.categoryId,
+                merchant = parent.merchant,
+                channel = defaultChannel,
+                payMethod = parsed.payMethod,
+                occurredAt = parsed.occurredAt,
+                orderNo = orderNo,
+                confidence = TxConfidence.HIGH,
+                status = TxStatus.CONFIRMED,
+                note = "退款冲抵"
+            )
+        } else {
+            val otherIncome = ctx.categories.firstOrNull { it.type == TxType.INCOME && it.name == "其他收入" }
+                ?: ctx.categories.firstOrNull { it.type == TxType.INCOME }
+            return TxModel(
+                amountCents = amount,
+                type = TxType.INCOME,
+                refundOfTxId = null,
+                isPendingRefund = true,
+                categoryId = otherIncome?.id,
+                merchant = merchant,
+                channel = defaultChannel,
+                payMethod = parsed.payMethod,
+                occurredAt = parsed.occurredAt,
+                orderNo = orderNo,
+                confidence = TxConfidence.LOW,
+                status = TxStatus.PENDING,
+                note = "待确认退款"
+            )
+        }
+    }
+
+    private fun isSalaryIncome(input: IngestInput, text: String, amountCents: Long, ctx: DedupContext): Boolean {
+        if (!ctx.salaryEnabled || !ctx.salaryAutoDetect) return false
+        if (amountCents < ctx.salaryMinCents) return false
+        return ctx.salaryKeywords.any { it.isNotBlank() && text.contains(it, ignoreCase = true) }
+    }
+
+    private fun matchingCandidates(newTx: TxModel, src: SourceType, ctx: DedupContext): List<TxModel> {
+        val window = if (src.isCsv) CSV_MERGE_WINDOW_MS else RT_MERGE_WINDOW_MS
+        val list = ctx.candidates.filter { c ->
+            c.id > 0L &&
+                !ctx.matchedTxIdsInBatch.contains(c.id) &&
+                !c.manualLocked &&
+                c.channel != Channel.MANUAL &&
+                src != SourceType.MANUAL &&
+                c.type == newTx.type &&
+                c.amountCents == newTx.amountCents &&
+                !(c.orderNo != null && newTx.orderNo != null && c.orderNo != newTx.orderNo) &&
+                !((src.isCsv || src.isScreen) && c.orderNo != null) &&
+                !(newTx.isRefundOffset && c.refundOfTxId != newTx.refundOfTxId) &&
+                abs(c.occurredAt - newTx.occurredAt) <= (if (c.mergedSourceTypes.any { it.isCsv }) CSV_MERGE_WINDOW_MS else window) &&
+                isSourceComplementary(c, src) &&
+                merchantCompatible(c.merchant, newTx.merchant)
+        }
+        return list.sortedWith(
+            compareByDescending<TxModel> { c ->
+                // CSV 优先认领同平台实时记录
+                src.isCsv && c.channel == src.mainChannel()
+            }.thenBy { abs(it.occurredAt - newTx.occurredAt) }
+        )
+    }
+
+    fun isSourceComplementary(c: TxModel, src: SourceType): Boolean {
+        if (src == SourceType.MANUAL || c.channel == Channel.MANUAL) return false
+        val already = c.mergedSourceTypes
+        return when (src) {
+            SourceType.BANK_SMS -> {
+                val hasPlatformChannel = c.channel == Channel.WECHAT || c.channel == Channel.ALIPAY ||
+                    already.any { it == SourceType.WECHAT_NOTIF || it == SourceType.ALIPAY_NOTIF }
+                hasPlatformChannel && !already.contains(SourceType.BANK_SMS)
+            }
+            SourceType.WECHAT_NOTIF, SourceType.ALIPAY_NOTIF -> {
+                // 页面或银行先到，随后到来的同平台通知也只能认领一次。
+                val sameScreen = c.channel == src.mainChannel() && already.any { it.isScreen }
+                !already.contains(src) && (sameScreen || (c.channel == Channel.BANK && already.contains(SourceType.BANK_SMS)))
+            }
+            SourceType.CSV_WECHAT, SourceType.CSV_ALIPAY -> {
+                val platformCh = src.mainChannel()
+                if (already.contains(src)) return false
+                val cHasPlatform = c.channel == platformCh || already.any { it.mainChannel() == platformCh }
+                val cIsBankOnly = c.mergedSourceTypes.isNotEmpty() && c.mergedSourceTypes.all { it == SourceType.BANK_SMS } ||
+                    (c.channel == Channel.BANK && c.mergedSourceTypes.isEmpty())
+                if (!cHasPlatform && !cIsBankOnly) return false
+                // 若候选主渠道属于另一平台且不含银行短信桥接，不能跨平台认领
+                if (c.channel == Channel.ALIPAY && platformCh == Channel.WECHAT && !already.contains(SourceType.BANK_SMS)) return false
+                if (c.channel == Channel.WECHAT && platformCh == Channel.ALIPAY && !already.contains(SourceType.BANK_SMS)) return false
+                true
+            }
+            SourceType.SCREEN_WECHAT, SourceType.SCREEN_ALIPAY -> {
+                // 屏幕抓历史账单：只补到「同平台实时通知已记且无单号」的记录上，绝不与另一屏幕记录或银行短信互并
+                val expectedNotif = if (src == SourceType.SCREEN_WECHAT) SourceType.WECHAT_NOTIF else SourceType.ALIPAY_NOTIF
+                c.channel == src.mainChannel() &&
+                    already.contains(expectedNotif) &&
+                    !already.any { it.isScreen } &&
+                    c.orderNo == null
+            }
+            SourceType.MANUAL -> false
+        }
+    }
+
+    private fun buildMergedTx(target: TxModel, incoming: TxModel, src: SourceType): Pair<TxModel, List<String>> {
+        val filled = mutableListOf<String>()
+        var channel = target.channel
+        var merchant = target.merchant
+        var payMethod = target.payMethod
+        var orderNo = target.orderNo
+
+        // 主渠道升级：BANK 记录遇到平台 CSV / 平台通知合并时升级为平台主渠道，保留 payMethod
+        if ((target.channel == Channel.BANK || target.channel == Channel.MANUAL) &&
+            (incoming.channel == Channel.WECHAT || incoming.channel == Channel.ALIPAY)
+        ) {
+            channel = incoming.channel
+            filled.add("channel")
+        }
+
+        // 商户名补全：原名为泛称或空，且新名称更具体时更新（尊重 userEdited）
+        if (!target.userEdited) {
+            val targetGeneric = isGenericMerchant(target.merchant)
+            val incomingBetter = !isGenericMerchant(incoming.merchant)
+            if ((targetGeneric || target.merchant.isBlank()) && incomingBetter && merchant != incoming.merchant) {
+                merchant = incoming.merchant
+                filled.add("merchant")
+            }
+        }
+
+        if (payMethod.isNullOrBlank() && !incoming.payMethod.isNullOrBlank()) {
+            payMethod = incoming.payMethod
+            filled.add("pay_method")
+        }
+
+        if (orderNo.isNullOrBlank() && !incoming.orderNo.isNullOrBlank()) {
+            orderNo = incoming.orderNo
+            filled.add("order_no")
+        }
+
+        val mergedSources = target.mergedSourceTypes + src
+        return target.copy(
+            channel = channel,
+            merchant = merchant,
+            payMethod = payMethod,
+            orderNo = orderNo,
+            updatedAt = maxOf(target.updatedAt, incoming.updatedAt),
+            mergedSourceTypes = mergedSources
+        ) to filled
+    }
+
+    fun isGenericMerchant(m: String?): Boolean {
+        if (m.isNullOrBlank()) return true
+        val c = merchantCore(m)
+        return GENERIC_MERCHANTS.any { c.equals(it, ignoreCase = true) || c.contains(it) }
+    }
+
+    fun merchantCore(m: String): String {
+        return ClassifyEngine.merchantCore(m)
+            .replace(" ", "")
+            .replace("有限公司", "")
+            .trim()
+    }
+
+    fun merchantCompatible(a: String, b: String): Boolean {
+        if (isGenericMerchant(a) || isGenericMerchant(b)) return true
+        val ka = merchantCore(a)
+        val kb = merchantCore(b)
+        if (ka.isEmpty() || kb.isEmpty()) return true
+        if (minOf(ka.length, kb.length) < 2) return ka == kb
+        return ka == kb || ka.contains(kb) || kb.contains(ka)
+    }
+
+    private fun normalizeDisplayMerchant(raw: String?, channel: Channel): String {
+        val t = raw?.trim().orEmpty()
+        if (t.isNotEmpty()) return t
+        return when (channel) {
+            Channel.WECHAT -> "微信支付"
+            Channel.ALIPAY -> "支付宝交易"
+            Channel.BANK -> "银行卡交易"
+            Channel.MANUAL -> "手动记账"
+        }
+    }
+
+    private fun cleanOrderNo(s: String?): String? {
+        if (s.isNullOrBlank()) return null
+        val t = s.trim().removePrefix("`").removePrefix("'").trim()
+        return if (t.isEmpty() || t == "-") null else t
+    }
+
+    fun parseInternalAndClassifyForManual(text: String, internalKeywords: InternalKeywords): Boolean {
+        return internalKeywords.isInternal(text)
+    }
+
+    fun kindOfType(t: TxType): ParsedKind? = when (t) {
+        TxType.EXPENSE -> ParsedKind.EXPENSE
+        TxType.INCOME -> ParsedKind.INCOME
+        TxType.EXCLUDED -> null
+    }
+}

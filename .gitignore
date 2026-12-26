@@ -1,0 +1,32 @@
+# --- Gradle / Kotlin / Android build outputs ---
+.gradle/
+.kotlin/
+build/
+**/build/
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+*.hprof
+*.apk
+*.aab
+*.ap_
+
+# --- Local configuration & signing secrets (NEVER commit) ---
+/local.properties
+local.properties
+keystore.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
+
+# --- Release bundles & local runtime artifacts ---
+release/
+.runtime/
+*.log
+
+# --- OS noise ---
+.DS_Store
+Thumbs.db

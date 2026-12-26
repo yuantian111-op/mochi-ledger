@@ -1,0 +1,56 @@
+[
+  {
+    "package_name": "com.tencent.mm",
+    "raw_title": "微信支付",
+    "raw_content": "微信支付凭证\n支付成功\n商户全称：测试商户1\n金额：¥19.90\n支付方式：零钱",
+    "expected": { "kind": "EXPENSE", "amount_cents": 1990 }
+  },
+  {
+    "package_name": "com.tencent.mm",
+    "raw_title": "微信支付",
+    "raw_content": "支付成功 金额：35.00元 商户全称：测试商户2",
+    "expected": { "kind": "EXPENSE", "amount_cents": 3500 }
+  },
+  {
+    "package_name": "com.tencent.mm",
+    "raw_title": "微信收款",
+    "raw_content": "二维码收款到账 12.50元 来自：测试商户3",
+    "expected": { "kind": "INCOME", "amount_cents": 1250 }
+  },
+  {
+    "package_name": "com.tencent.mm",
+    "raw_title": "退款通知",
+    "raw_content": "退款成功 退款金额：30.00元 原路退回至零钱",
+    "expected": { "kind": "REFUND", "amount_cents": 3000 }
+  },
+  {
+    "package_name": "com.eg.android.AlipayGphone",
+    "raw_title": "支付宝",
+    "raw_content": "你有一笔支出 45.80元\n商户：测试商户4\n付款方式：花呗",
+    "expected": { "kind": "EXPENSE", "amount_cents": 4580 }
+  },
+  {
+    "package_name": "com.eg.android.AlipayGphone",
+    "raw_title": "支付宝",
+    "raw_content": "消费 128.00元 付款成功 商户全称：测试商户5",
+    "expected": { "kind": "EXPENSE", "amount_cents": 12800 }
+  },
+  {
+    "package_name": "com.eg.android.AlipayGphone",
+    "raw_title": "退款提醒",
+    "raw_content": "你的退款已原路退回：退款成功 59.00元",
+    "expected": { "kind": "REFUND", "amount_cents": 5900 }
+  },
+  {
+    "package_name": "BANK_SMS",
+    "raw_title": "",
+    "raw_content": "【招商银行】您尾号8888账户消费支出人民币35.00元",
+    "expected": { "kind": "EXPENSE", "amount_cents": 3500 }
+  },
+  {
+    "package_name": "BANK_SMS",
+    "raw_title": "",
+    "raw_content": "【工商银行】您尾号6666卡入账人民币12,500.00元（工资）",
+    "expected": { "kind": "INCOME", "amount_cents": 1250000 }
+  }
+]

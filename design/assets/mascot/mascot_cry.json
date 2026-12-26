@@ -1,0 +1,29 @@
+{
+  "name": "mascot_cry",
+  "seed": 20261226,
+  "size": [
+    1024,
+    1024
+  ],
+  "loras": [
+    [
+      "moss_8steps_dmd2_lora.safetensors",
+      1.0
+    ],
+    [
+      "moss_anime_lora.safetensors",
+      0.65
+    ],
+    [
+      "ba\\moss_ba_style.safetensors",
+      0.55
+    ],
+    [
+      "community\\AestheticMasterpiece.safetensors",
+      0.4
+    ]
+  ],
+  "prompt": "masterpiece, best quality, clean lineart, cel shading, soft pastel color palette, anime illustration, simple white background, solid white background, chibi, 1girl, solo, cat ears, short fluffy white hair, amber eyes, a tiny golden abacus hairpin on her bangs, cream knitted cardigan, white collared shirt, mint green bow tie, full body, sitting on the floor, holding an empty open wallet, crying with big teary eyes and visible tears streaming down cheeks, open mouth wail, cat ears drooping down, centered composition",
+  "negative": "worst quality, low quality, bad anatomy, bad hands, extra fingers, missing fingers, deformed, blurry, watermark, text, signature, logo, realistic, photo, 3d render, complex background, gradient background, dark background, nsfw",
+  "elapsed_sec": 25.7
+}

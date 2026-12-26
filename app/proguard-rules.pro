@@ -1,0 +1,4 @@
+-keep class com.mochi.ledger.data.db.** { *; }
+-keepclassmembers class * { @androidx.room.* <methods>; }
+-keepattributes Signature, InnerClasses, EnclosingMethod, Exceptions
+-dontwarn org.jetbrains.annotations.**

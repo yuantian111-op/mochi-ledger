@@ -1,0 +1,23 @@
+{
+  "expense_categories": [
+    {"key": "food", "name": "餐饮", "icon": "food", "color": "#3BA99C", "words": ["美团外卖", "饿了么", "肯德基", "麦当劳", "必胜客", "汉堡王", "海底捞", "沙县", "兰州拉面", "老乡鸡", "大米先生", "真功夫", "杨国福", "张亮麻辣烫", "德克士", "塔斯汀", "外婆家", "西贝", "太二酸菜鱼", "食其家", "吉野家", "呷哺", "肯德基宅急送"]},
+    {"key": "drink", "name": "饮品", "icon": "drink", "color": "#6CB4EE", "words": ["瑞幸", "luckin", "星巴克", "蜜雪冰城", "喜茶", "奈雪", "霸王茶姬", "茶百道", "沪上阿姨", "古茗", "一点点", "COCO都可", "库迪", "Manner", "Tims", "柠檬茶", "鲜果茶"]},
+    {"key": "shopping", "name": "购物", "icon": "shopping", "color": "#EE7B8B", "words": ["淘宝", "天猫", "京东", "拼多多", "抖音电商", "快手小店", "唯品会", "山姆会员", "得物", "小红书商城", "苏宁", "优衣库", "UR旗舰店", "ZARA", "李宁", "安踏"]},
+    {"key": "daily", "name": "日用", "icon": "daily", "color": "#B39CE0", "words": ["盒马", "永辉", "沃尔玛", "大润发", "华润万家", "屈臣氏", "名创优品", "无印良品", "家乐福", "物美", "联华", "便利店", "全家", "罗森", "7-ELEVEN", "美宜佳"]},
+    {"key": "transport", "name": "交通", "icon": "transport", "color": "#F2B84B", "words": ["地铁", "公交", "滴滴", "高德打车", "曹操出行", "T3出行", "哈啰", "青桔", "12306", "中国铁路", "航旅纵横", "南方航空", "东方航空", "国航", "春秋航空", "加油", "中石化", "中石油", "停车", "ETC", "神州租车", "一嗨租车"]},
+    {"key": "housing", "name": "居住缴费", "icon": "housing", "color": "#8B9BB4", "words": ["中国移动", "中国联通", "中国电信", "话费", "手机充值", "流量充值", "宽带", "电费", "水费", "燃气", "国网电力", "南方电网", "房租", "物业费", "供暖"]},
+    {"key": "entertainment", "name": "娱乐", "icon": "entertainment", "color": "#C58BEE", "words": ["哔哩哔哩", "bilibili", "大会员", "腾讯视频", "爱奇艺", "优酷", "芒果TV", "网易云音乐", "QQ音乐", "酷狗音乐", "Steam", "PlayStation", "任天堂", "米哈游", "原神", "崩坏", "王者荣耀", "和平精英", "网易游戏", "腾讯游戏", "万达影城", "猫眼", "淘票票", "剧本杀"]},
+    {"key": "medical", "name": "医疗", "icon": "medical", "color": "#E07A7A", "words": ["大药房", "药店", "老百姓大药房", "益丰", "大参林", "海王星辰", "医院", "门诊", "体检", "口腔", "牙医", "爱尔眼科"]},
+    {"key": "pet", "name": "宠物", "icon": "pet", "color": "#E8A87C", "words": ["宠物医院", "猫粮", "狗粮", "宠物用品", "pidan", "诚实一口", "波奇宠物", "宠物店"]},
+    {"key": "social", "name": "人情红包", "icon": "social", "color": "#EE7B8B", "words": ["红包", "礼金", "份子钱", "转账给", "亲属卡"]},
+    {"key": "other_expense", "name": "其他支出", "icon": "other", "color": "#9AA1AC", "words": []}
+  ],
+  "income_categories": [
+    {"key": "salary", "name": "工资薪资", "icon": "salary", "color": "#E89B25", "words": []},
+    {"key": "redpacket", "name": "红包转账", "icon": "social", "color": "#EE7B8B", "words": ["微信红包", "红包", "转账", "QQ红包"]},
+    {"key": "reimburse", "name": "报销", "icon": "salary", "color": "#3BA99C", "words": ["报销", "差旅报销"]},
+    {"key": "secondhand", "name": "二手闲置", "icon": "shopping", "color": "#6CB4EE", "words": ["闲鱼", "转转", "二手"]},
+    {"key": "invest", "name": "理财收益", "icon": "salary", "color": "#E8A87C", "words": ["分红", "利息", "理财收益"]},
+    {"key": "other_income", "name": "其他收入", "icon": "other", "color": "#9AA1AC", "words": []}
+  ]
+}

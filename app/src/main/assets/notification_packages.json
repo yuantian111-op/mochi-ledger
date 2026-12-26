@@ -1,0 +1,28 @@
+{
+  "note": "非微信/支付宝的支付类通知来源白名单（银行 App、云闪付、数字人民币、电商支付）。仅用于通知监听本地解析，不联网、不上传；只识别消费/入账类动账通知，营销、验证码、登录提醒一律忽略。",
+  "version": 1,
+  "apps": [
+    { "pkg": "com.unionpay", "label": "云闪付" },
+    { "pkg": "cn.gov.pbc.dcep", "label": "数字人民币" },
+    { "pkg": "cmb.pb", "label": "招商银行" },
+    { "pkg": "com.cmbchina.ccd.pluto.cmbActivity", "label": "掌上生活" },
+    { "pkg": "com.icbc", "label": "中国工商银行" },
+    { "pkg": "com.chinamworld.main", "label": "中国建设银行" },
+    { "pkg": "com.android.bankabc", "label": "中国农业银行" },
+    { "pkg": "com.chinamworld.bocmbci", "label": "中国银行" },
+    { "pkg": "com.bankcomm.Bankcomm", "label": "交通银行" },
+    { "pkg": "com.yitong.mbank.psbc", "label": "邮储银行" },
+    { "pkg": "com.ecitic.bank.mobile", "label": "中信银行" },
+    { "pkg": "cn.com.cmbc.newmbank", "label": "民生银行" },
+    { "pkg": "com.cib.xyk", "label": "兴业银行" },
+    { "pkg": "com.spdbccc.app", "label": "浦发银行" },
+    { "pkg": "com.cebbank.mobile.cemb", "label": "光大银行" },
+    { "pkg": "com.pingan.paces.ccms", "label": "平安口袋银行" },
+    { "pkg": "com.cgbchina.xpt", "label": "广发银行" },
+    { "pkg": "com.jingdong.app.mall", "label": "京东" },
+    { "pkg": "com.jd.jrapp", "label": "京东金融" },
+    { "pkg": "com.sankuai.meituan", "label": "美团" },
+    { "pkg": "com.xunmeng.pinduoduo", "label": "拼多多" },
+    { "pkg": "com.taobao.taobao", "label": "淘宝" }
+  ]
+}
