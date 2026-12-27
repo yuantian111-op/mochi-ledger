@@ -1,9 +1,16 @@
 package com.mochi.ledger.ui
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.mochi.ledger.AppContainer
+import com.mochi.ledger.CrashLogger
+import com.mochi.ledger.capture.DiagnosticEngine
+import com.mochi.ledger.capture.DiagnosticSeverity
+import com.mochi.ledger.capture.ListenerHealthState
+import com.mochi.ledger.capture.ListenerKeepAliveService
+import com.mochi.ledger.capture.ListenerWatchdog
 import com.mochi.ledger.capture.TxNotificationListenerService
 import com.mochi.ledger.data.prefs.UserSettings
 import com.mochi.ledger.data.repo.CsvPreview
@@ -16,10 +23,16 @@ import com.mochi.ledger.domain.model.*
 import com.mochi.ledger.domain.stats.LedgerSummary
 import com.mochi.ledger.domain.stats.StatsEngine
 import com.mochi.ledger.parser.CsvBillParser
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class BudgetItemUi(
     val budget: BudgetModel,
@@ -43,7 +56,8 @@ data class MainUiState(
     val anyCategoryWarn: Boolean = false,
     val hasSalaryInWindow: Boolean = false,
     val permissionGranted: Boolean = false,
-    val listenerConnected: Boolean = false
+    val listenerConnected: Boolean = false,
+    val listenerHealth: ListenerHealthState = ListenerHealthState()
 )
 
 private data class ComboA(
@@ -57,17 +71,24 @@ private data class ComboA(
 private data class ComboB(
     val rules: List<CategoryRuleModel>,
     val unparsedCount: Int,
-    val permGranted: Boolean,
-    val connected: Boolean
+    val health: ListenerHealthState
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class AppViewModel(private val container: AppContainer) : ViewModel() {
+class AppViewModel(
+    private val container: AppContainer,
+    appContext: Context? = null
+) : ViewModel() {
     private val repo: LedgerRepository = container.repo
     private val prefs = container.userPrefs
+    @Volatile
+    private var cachedAppContext: Context? = appContext?.applicationContext
+
+    private val _uiMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val uiMessages: SharedFlow<String> = _uiMessages.asSharedFlow()
 
     private val _windowOffset = MutableStateFlow(0)
-    private val _permGranted = TxNotificationListenerService.permission
+    private val _listenerHealth = TxNotificationListenerService.health
 
     // 长时间驻留或跨年回到前台时，不继续展示上一个自然日所属账期。
     private val shanghai = java.time.ZoneId.of("Asia/Shanghai")
@@ -109,11 +130,11 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
             txs = txs, summary = summary, totalBudget = totalProg,
             budgetsRaw = b, categories = c
         ), b, c)
-    }
+    }.flowOn(Dispatchers.Default)
 
     val uiState: StateFlow<MainUiState> = combine(
         aFlow,
-        combine(repo.observeAllRules(), repo.observeUnparsedCount(), _permGranted, TxNotificationListenerService.connected) { r, u, p, live -> ComboB(r, u, p, live) }
+        combine(repo.observeAllRules(), repo.observeUnparsedCount(), _listenerHealth) { r, u, h -> ComboB(r, u, h) }
     ) { (base, budgetsRaw, cats), cb ->
         val items = budgetsRaw.filter { it.scope == "CATEGORY" }.map { bm ->
             val cat = cats.firstOrNull { it.id == bm.categoryId }
@@ -126,14 +147,78 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
             hasSalaryInWindow = base.txs.any { it.isSalary && it.type == TxType.INCOME && !it.isRefundOffset },
             rules = cb.rules,
             unparsedCount = cb.unparsedCount,
-            permissionGranted = cb.permGranted,
-            listenerConnected = cb.permGranted && cb.connected
+            permissionGranted = cb.health.permissionGranted && cb.health.componentEnabled,
+            listenerConnected = cb.health.isLive,
+            listenerHealth = cb.health
         )
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, MainUiState())
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, MainUiState())
 
-    fun refreshPermissionState(context: android.content.Context) {
-        TxNotificationListenerService.refreshAccess(context)
+    private fun reportIoError(tag: String, errorHint: String, e: Throwable) {
+        val ctx = cachedAppContext
+        if (ctx != null) {
+            CrashLogger.logBackgroundException(ctx, tag, e)
+        }
+        DiagnosticEngine.log(
+            ctx,
+            "VM:$tag",
+            "操作异常(${e.javaClass.simpleName}): ${e.message.orEmpty()}",
+            DiagnosticSeverity.FAIL
+        )
+        _uiMessages.tryEmit(errorHint)
+    }
+
+    private fun launchSafeIo(
+        tag: String,
+        errorHint: String,
+        block: suspend () -> Unit
+    ) {
+        val handler = CoroutineExceptionHandler { _, throwable ->
+            if (throwable !is CancellationException) {
+                reportIoError(tag, errorHint, throwable)
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO + handler) {
+            try {
+                block()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                reportIoError(tag, errorHint, t)
+            }
+        }
+    }
+
+    fun refreshPermissionState(context: Context) {
+        val appCtx = context.applicationContext
+        cachedAppContext = appCtx
+        val prev = TxNotificationListenerService.health.value
+        val next = TxNotificationListenerService.refreshHealth(context)
         currentDay.value = java.time.LocalDate.now(shanghai)
+        val healthChanged =
+            prev.permissionGranted != next.permissionGranted ||
+                prev.componentEnabled != next.componentEnabled ||
+                prev.connected != next.connected ||
+                prev.ignoringBatteryOptimizations != next.ignoringBatteryOptimizations
+        if (healthChanged) {
+            ListenerWatchdog.syncSchedule(appCtx)
+            ListenerKeepAliveService.sync(
+                appCtx,
+                uiState.value.settings.keepAliveForegroundEnabled,
+                fromForeground = true
+            )
+        }
+    }
+
+    fun setKeepAliveForegroundEnabled(context: Context, enabled: Boolean) {
+        val appCtx = context.applicationContext
+        cachedAppContext = appCtx
+        ListenerKeepAliveService.setEnabledPref(appCtx, enabled)
+        ListenerKeepAliveService.sync(appCtx, enabled, fromForeground = true)
+        ListenerWatchdog.syncSchedule(appCtx)
+        launchSafeIo("setKeepAliveForegroundEnabled", "保存保活设置失败，请重试") {
+            prefs.setKeepAliveForegroundEnabled(enabled)
+        }
     }
 
     fun shiftWindow(delta: Int) {
@@ -143,77 +228,170 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
     fun resetWindow() { _windowOffset.value = 0 }
 
     fun openSpecificWindow(target: CycleWindow) {
-        val s = prefs.settingsFlow
         viewModelScope.launch {
-            val curSettings = prefs.getSnapshot()
-            val cur = CycleCalculator.windowFor(curSettings.paydayEnabled, curSettings.paydayDay, System.currentTimeMillis())
-            // 计算相差账期数（最多向前找 120 期）
-            var probe = cur
-            var steps = 0
-            while (probe.cycleKey != target.cycleKey && steps > -120) {
-                probe = CycleCalculator.shiftWindow(probe, -1, curSettings.paydayEnabled, curSettings.paydayDay)
-                steps--
+            try {
+                val curSettings = prefs.getSnapshot()
+                val cur = CycleCalculator.windowFor(curSettings.paydayEnabled, curSettings.paydayDay, System.currentTimeMillis())
+                // 计算相差账期数（最多向前找 120 期）
+                var probe = cur
+                var steps = 0
+                while (probe.cycleKey != target.cycleKey && steps > -120) {
+                    probe = CycleCalculator.shiftWindow(probe, -1, curSettings.paydayEnabled, curSettings.paydayDay)
+                    steps--
+                }
+                if (probe.cycleKey == target.cycleKey) _windowOffset.value = steps
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                reportIoError("openSpecificWindow", "切换账期失败，请重试", t)
             }
-            if (probe.cycleKey == target.cycleKey) _windowOffset.value = steps
         }
     }
 
     // ---------------- 设置与薪资模块 ----------------
     fun setPaydayEnabled(on: Boolean) {
-        viewModelScope.launch(Dispatchers.IO) {
+        launchSafeIo("setPaydayEnabled", "更新发薪日设置失败，请重试") {
             prefs.setPaydayEnabled(on)
             _windowOffset.value = 0
             repo.checkBudgetAlerts()
         }
     }
-    fun setPaydayDay(day: Int) { viewModelScope.launch(Dispatchers.IO) { prefs.setPaydayDay(day); repo.checkBudgetAlerts() } }
-    fun setSalaryAutoDetect(on: Boolean) { viewModelScope.launch(Dispatchers.IO) { prefs.setSalaryAutoDetect(on) } }
-    fun setSalaryKeywords(set: Set<String>) { viewModelScope.launch(Dispatchers.IO) { prefs.setSalaryKeywords(set) } }
+    fun setPaydayDay(day: Int) {
+        launchSafeIo("setPaydayDay", "更新发薪日失败，请重试") {
+            prefs.setPaydayDay(day)
+            repo.checkBudgetAlerts()
+        }
+    }
+    fun setSalaryAutoDetect(on: Boolean) {
+        launchSafeIo("setSalaryAutoDetect", "更新薪资识别设置失败，请重试") {
+            prefs.setSalaryAutoDetect(on)
+        }
+    }
+    fun setSalaryKeywords(set: Set<String>) {
+        launchSafeIo("setSalaryKeywords", "保存薪资关键词失败，请重试") {
+            prefs.setSalaryKeywords(set)
+        }
+    }
     fun setSalaryMinYuan(yuan: String) {
         val cents = com.mochi.ledger.parser.MoneyUtils.parseToCents(yuan) ?: 0L
-        viewModelScope.launch(Dispatchers.IO) { prefs.setSalaryMinCents(cents) }
+        launchSafeIo("setSalaryMinYuan", "保存薪资门槛失败，请重试") {
+            prefs.setSalaryMinCents(cents)
+        }
     }
-    fun setNotifyTxEnabled(on: Boolean) { viewModelScope.launch(Dispatchers.IO) { prefs.setNotifyTxEnabled(on) } }
-    fun setDebugCapture(on: Boolean) { viewModelScope.launch(Dispatchers.IO) { prefs.setDebugCaptureEnabled(on) } }
+    fun setNotifyTxEnabled(on: Boolean) {
+        launchSafeIo("setNotifyTxEnabled", "更新通知提醒设置失败，请重试") {
+            prefs.setNotifyTxEnabled(on)
+        }
+    }
+    fun setDebugCapture(on: Boolean) {
+        launchSafeIo("setDebugCapture", "更新调试捕获设置失败，请重试") {
+            prefs.setDebugCaptureEnabled(on)
+        }
+    }
     // ---------------- 交易操作 ----------------
     fun updateCategory(txId: Long, catId: Long) {
-        viewModelScope.launch(Dispatchers.IO) { repo.updateCategoryAndLearn(txId, catId) }
+        launchSafeIo("updateCategory", "修改分类失败，请重试") {
+            repo.updateCategoryAndLearn(txId, catId)
+        }
     }
-    fun markExcluded(txId: Long) { viewModelScope.launch(Dispatchers.IO) { repo.markExcluded(txId) } }
-    fun restoreIncluded(txId: Long) { viewModelScope.launch(Dispatchers.IO) { repo.restoreIncluded(txId) } }
+    fun markExcluded(txId: Long) {
+        launchSafeIo("markExcluded", "标记不计入失败，请重试") {
+            repo.markExcluded(txId)
+        }
+    }
+    fun restoreIncluded(txId: Long) {
+        launchSafeIo("restoreIncluded", "恢复计入失败，请重试") {
+            repo.restoreIncluded(txId)
+        }
+    }
     fun deleteTransaction(txId: Long, onDone: () -> Unit) {
-        viewModelScope.launch(Dispatchers.IO) { repo.deleteTransaction(txId); launch(Dispatchers.Main) { onDone() } }
+        launchSafeIo("deleteTransaction", "删除交易失败，请重试") {
+            repo.deleteTransaction(txId)
+            withContext(Dispatchers.Main) { onDone() }
+        }
     }
     fun addManual(amountCents: Long, type: TxType, merchant: String, catId: Long?, occurredAt: Long, note: String) {
-        viewModelScope.launch(Dispatchers.IO) { repo.addManualTx(amountCents, type, merchant, catId, occurredAt, note) }
+        launchSafeIo("addManual", "保存手动记账失败，请重试") {
+            repo.addManualTx(amountCents, type, merchant, catId, occurredAt, note)
+        }
     }
     fun updateTxFields(txId: Long, amount: Long?, merchant: String?, catId: Long?, occurredAt: Long?, payMethod: String?, note: String?, type: TxType?) {
-        viewModelScope.launch(Dispatchers.IO) { repo.updateTxFields(txId, amount, merchant, catId, occurredAt, payMethod, note, type) }
+        launchSafeIo("updateTxFields", "更新账单详情失败，请重试") {
+            repo.updateTxFields(txId, amount, merchant, catId, occurredAt, payMethod, note, type)
+        }
     }
     fun mergeTransactions(keepId: Long, absorbId: Long, onDone: () -> Unit) {
-        viewModelScope.launch(Dispatchers.IO) { repo.mergeTransactions(keepId, absorbId); launch(Dispatchers.Main) { onDone() } }
+        launchSafeIo("mergeTransactions", "合并交易失败，请重试") {
+            repo.mergeTransactions(keepId, absorbId)
+            withContext(Dispatchers.Main) { onDone() }
+        }
     }
-    fun splitTransaction(txId: Long) { viewModelScope.launch(Dispatchers.IO) { repo.splitMergedTransaction(txId) } }
-    fun linkRefund(refundId: Long, parentId: Long) { viewModelScope.launch(Dispatchers.IO) { repo.linkRefundToExpense(refundId, parentId) } }
+    fun splitTransaction(txId: Long) {
+        launchSafeIo("splitTransaction", "拆分合并交易失败，请重试") {
+            repo.splitMergedTransaction(txId)
+        }
+    }
+    fun linkRefund(refundId: Long, parentId: Long) {
+        launchSafeIo("linkRefund", "关联退款失败，请重试") {
+            repo.linkRefundToExpense(refundId, parentId)
+        }
+    }
 
-    fun ignoreUnparsed(rawId: Long) { viewModelScope.launch(Dispatchers.IO) { repo.ignoreUnparsed(rawId) } }
+    fun ignoreUnparsed(rawId: Long) {
+        launchSafeIo("ignoreUnparsed", "忽略待处理消息失败，请重试") {
+            repo.ignoreUnparsed(rawId)
+        }
+    }
     fun manualResolveUnparsed(rawId: Long, cents: Long, merchant: String, type: TxType, catId: Long) {
-        viewModelScope.launch(Dispatchers.IO) { repo.manualResolveUnparsed(rawId, cents, merchant, type, catId) }
+        launchSafeIo("manualResolveUnparsed", "手动入账失败，请重试") {
+            repo.manualResolveUnparsed(rawId, cents, merchant, type, catId)
+        }
     }
 
     // ---------------- 预算 ----------------
     fun saveBudget(scope: String, catId: Long?, cents: Long) {
-        viewModelScope.launch(Dispatchers.IO) { repo.upsertBudget(scope, catId, cents) }
+        launchSafeIo("saveBudget", "保存预算失败，请重试") {
+            repo.upsertBudget(scope, catId, cents)
+        }
     }
     fun setBudgetFlags(id: Long, a80: Boolean, a100: Boolean) {
-        viewModelScope.launch(Dispatchers.IO) { repo.updateBudgetAlertFlags(id, a80, a100) }
+        launchSafeIo("setBudgetFlags", "更新预算预警设置失败，请重试") {
+            repo.updateBudgetAlertFlags(id, a80, a100)
+        }
     }
-    fun deleteBudget(id: Long) { viewModelScope.launch(Dispatchers.IO) { repo.deleteBudget(id) } }
+    fun updateTotalBudgetAlerts(a80: Boolean, a100: Boolean) {
+        launchSafeIo("updateTotalBudgetAlerts", "更新总预算预警失败，请重试") {
+            val total = repo.getBudgetsForCurrentWindow().firstOrNull { it.scope == "TOTAL" }
+            if (total != null) {
+                repo.updateBudgetAlertFlags(total.id, a80, a100)
+            }
+        }
+    }
+    fun deleteBudget(id: Long) {
+        launchSafeIo("deleteBudget", "删除预算失败，请重试") {
+            repo.deleteBudget(id)
+        }
+    }
 
     // ---------------- 规则 ----------------
-    fun saveRule(rule: CategoryRuleModel) { viewModelScope.launch(Dispatchers.IO) { repo.saveRule(rule) } }
-    fun deleteRule(id: Long) { viewModelScope.launch(Dispatchers.IO) { repo.deleteRule(id) } }
-    fun resetSystemRules() { viewModelScope.launch(Dispatchers.IO) { repo.resetSystemRules() } }
+    fun saveRule(rule: CategoryRuleModel) {
+        launchSafeIo("saveRule", "保存分类规则失败，请重试") {
+            repo.saveRule(rule)
+        }
+    }
+    fun deleteRule(id: Long) {
+        launchSafeIo("deleteRule", "删除分类规则失败，请重试") {
+            repo.deleteRule(id)
+        }
+    }
+    fun resetSystemRules() {
+        launchSafeIo("resetSystemRules", "重置系统规则失败，请重试") {
+            repo.resetSystemRules()
+        }
+    }
+
+    suspend fun pruneOldIgnoredRawEvents(retentionDays: Int = 90): Int =
+        repo.pruneOldIgnoredRawEvents(retentionDays)
 
     // ---------------- CSV 与备份（挂起函数，供 UI 协程调用并等待结果） ----------------
     suspend fun previewCsv(bytes: ByteArray): CsvPreview = repo.previewCsv(bytes)
@@ -225,6 +403,22 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
     }
     suspend fun getSummaryInWindow(w: com.mochi.ledger.domain.cycle.CycleWindow): Long =
         repo.getSummaryInWindow(w, prefs.getSnapshot().paydayEnabled).netExpenseCents
+    suspend fun getLast6WindowSummaries(
+        selectedWindow: CycleWindow,
+        paydayEnabled: Boolean,
+        paydayDay: Int
+    ): List<Pair<String, Long>> = withContext(Dispatchers.IO) {
+        val windows = CycleCalculator.last6Windows(selectedWindow, paydayEnabled, paydayDay)
+        coroutineScope {
+            windows.map { w ->
+                async {
+                    w.paydayRangeLabel().take(5) to repo.getSummaryInWindow(w, paydayEnabled).netExpenseCents
+                }
+            }.awaitAll()
+        }
+    }
+    fun observeTx(txId: Long): Flow<TxModel?> = repo.observeTxById(txId)
+    fun observeRawForTx(txId: Long): Flow<List<RawEventModel>> = repo.observeRawForTx(txId)
     suspend fun getTxOnce(txId: Long) = repo.getTxByIdOnce(txId)
     suspend fun getRawsForTx(txId: Long) = repo.getRawEventsForTxOnce(txId)
     suspend fun getRecentExpenseList() = repo.getRecentExpenses(200)
@@ -254,10 +448,10 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     companion object {
-        fun factory(container: AppContainer): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
+        fun factory(container: AppContainer, appContext: Context? = null): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return AppViewModel(container) as T
+                return AppViewModel(container, appContext) as T
             }
         }
     }

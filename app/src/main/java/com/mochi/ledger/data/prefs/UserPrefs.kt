@@ -2,13 +2,38 @@ package com.mochi.ledger.data.prefs
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
+import com.mochi.ledger.CrashLogger
+import com.mochi.ledger.capture.DiagnosticEngine
+import com.mochi.ledger.capture.DiagnosticSeverity
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
-private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "mochi_prefs")
+@Volatile
+private var prefsAppContext: Context? = null
+
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "mochi_prefs",
+    corruptionHandler = ReplaceFileCorruptionHandler { ex ->
+        runCatching {
+            DiagnosticEngine.log(
+                context = prefsAppContext,
+                tag = "DATASTORE",
+                message = "mochi_prefs 损坏已自动重置：${ex.javaClass.simpleName}",
+                level = DiagnosticSeverity.WARN
+            )
+        }
+        runCatching {
+            prefsAppContext?.let { ctx ->
+                CrashLogger.logBackgroundException(ctx, "UserPrefs.corruptionHandler", ex)
+            }
+        }
+        emptyPreferences()
+    }
+)
 
 data class UserSettings(
     val paydayEnabled: Boolean = false,
@@ -21,9 +46,14 @@ data class UserSettings(
     val notifDisconnected: Boolean = false,
     val lastListenerConnectedAt: Long = 0L,
     val lastCsvImportAt: Long = 0L,
+    val keepAliveForegroundEnabled: Boolean = true,
 )
 
 class UserPrefs(private val context: Context) {
+    init {
+        prefsAppContext = context.applicationContext ?: context
+    }
+
     object Keys {
         val PAYDAY_ENABLED = booleanPreferencesKey("payday_enabled")
         val PAYDAY_DAY = intPreferencesKey("payday_day")
@@ -35,6 +65,7 @@ class UserPrefs(private val context: Context) {
         val NOTIF_DISCONNECTED = booleanPreferencesKey("notif_disconnected")
         val LAST_LISTENER_CONNECTED = longPreferencesKey("last_listener_connected_at")
         val LAST_CSV_IMPORT_AT = longPreferencesKey("last_csv_import_at")
+        val KEEP_ALIVE_FOREGROUND = booleanPreferencesKey("keep_alive_foreground_enabled")
     }
 
     val settingsFlow: Flow<UserSettings> = context.dataStore.data.map { p ->
@@ -49,6 +80,7 @@ class UserPrefs(private val context: Context) {
             notifDisconnected = p[Keys.NOTIF_DISCONNECTED] ?: false,
             lastListenerConnectedAt = p[Keys.LAST_LISTENER_CONNECTED] ?: 0L,
             lastCsvImportAt = p[Keys.LAST_CSV_IMPORT_AT] ?: 0L,
+            keepAliveForegroundEnabled = p[Keys.KEEP_ALIVE_FOREGROUND] ?: true,
         )
     }
 
@@ -64,6 +96,7 @@ class UserPrefs(private val context: Context) {
     suspend fun setNotifDisconnected(v: Boolean) { context.dataStore.edit { it[Keys.NOTIF_DISCONNECTED] = v } }
     suspend fun setLastListenerConnectedAt(v: Long) { context.dataStore.edit { it[Keys.LAST_LISTENER_CONNECTED] = v } }
     suspend fun setLastCsvImportAt(v: Long) { context.dataStore.edit { it[Keys.LAST_CSV_IMPORT_AT] = v } }
+    suspend fun setKeepAliveForegroundEnabled(v: Boolean) { context.dataStore.edit { it[Keys.KEEP_ALIVE_FOREGROUND] = v } }
     suspend fun getBackupSettingsMap(): Map<String, Any?> {
         val s = getSnapshot()
         return mapOf(
@@ -73,7 +106,8 @@ class UserPrefs(private val context: Context) {
             "salary_keywords" to org.json.JSONArray(s.salaryKeywords.toList()).toString(),
             "salary_min_amount_cents" to s.salaryMinAmountCents,
             "notify_tx_enabled" to s.notifyTxEnabled,
-            "debug_capture_enabled" to s.debugCaptureEnabled
+            "debug_capture_enabled" to s.debugCaptureEnabled,
+            "keep_alive_foreground_enabled" to s.keepAliveForegroundEnabled
         )
     }
 
@@ -93,6 +127,7 @@ class UserPrefs(private val context: Context) {
             ((map["salary_min_amount_cents"] as? Number)?.toLong())?.let { p[Keys.SALARY_MIN_CENTS] = it }
             (map["notify_tx_enabled"] as? Boolean)?.let { p[Keys.NOTIFY_TX_ENABLED] = it }
             (map["debug_capture_enabled"] as? Boolean)?.let { p[Keys.DEBUG_CAPTURE] = it }
+            (map["keep_alive_foreground_enabled"] as? Boolean)?.let { p[Keys.KEEP_ALIVE_FOREGROUND] = it }
         }
     }
 }

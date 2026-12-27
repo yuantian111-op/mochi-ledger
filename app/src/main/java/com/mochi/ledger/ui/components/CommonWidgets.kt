@@ -1,9 +1,13 @@
 package com.mochi.ledger.ui.components
 
 import androidx.compose.foundation.*
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.horizontalDrag
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -123,9 +127,11 @@ fun TransactionRowItem(
     onChangeCategory: () -> Unit,
     onExclude: () -> Unit
 ) {
-    val offsetPx = remember { androidx.compose.animation.core.Animatable(0f) }
+    val offsetPx = remember(tx.id) { androidx.compose.animation.core.Animatable(0f) }
+    val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val maxSwipePx = with(density) { 156.dp.toPx() }
+    val isExcluded = tx.type == TxType.EXCLUDED
 
     Box(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(0.dp))) {
         // 底层按钮（左滑后露出）
@@ -136,27 +142,41 @@ fun TransactionRowItem(
         ) {
             Box(
                 modifier = Modifier.fillMaxHeight().width(78.dp).background(MintPrimary).clickable {
+                    scope.launch { offsetPx.animateTo(0f) }
                     onChangeCategory()
                 },
                 contentAlignment = Alignment.Center
             ) { Text("改分类", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
             Box(
-                modifier = Modifier.fillMaxHeight().width(78.dp).background(AmberWarn).clickable {
-                    onExclude()
-                },
+                modifier = Modifier.fillMaxHeight().width(78.dp)
+                    .background(if (isExcluded) IncomeGreen else AmberWarn)
+                    .clickable {
+                        scope.launch { offsetPx.animateTo(0f) }
+                        onExclude()
+                    },
                 contentAlignment = Alignment.Center
-            ) { Text("不计入", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+            ) {
+                Text(
+                    if (isExcluded) "恢复计入" else "不计入",
+                    color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold
+                )
+            }
         }
 
-        val isExcluded = tx.type == TxType.EXCLUDED
         val alphaMod = if (isExcluded) Modifier.graphicsLayer { alpha = 0.65f } else Modifier
 
         Row(
             modifier = Modifier.fillMaxWidth()
                 .offset { IntOffset(offsetPx.value.roundToInt(), 0) }
                 .background(Color.White)
-                .swipeRevealModifier(offsetPx, maxSwipePx)
-                .clickable { onClick() }
+                .swipeRevealModifier(offsetPx, maxSwipePx, scope)
+                .clickable {
+                    if (offsetPx.value < -10f) {
+                        scope.launch { offsetPx.animateTo(0f) }
+                    } else {
+                        onClick()
+                    }
+                }
                 .then(alphaMod)
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -213,26 +233,48 @@ private fun MiniTag(text: String, bg: Color, fg: Color) {
 @Composable
 private fun Modifier.swipeRevealModifier(
     offsetPx: androidx.compose.animation.core.Animatable<Float, androidx.compose.animation.core.AnimationVector1D>,
-    maxSwipePx: Float
+    maxSwipePx: Float,
+    scope: kotlinx.coroutines.CoroutineScope
 ): Modifier {
-    val scope = rememberCoroutineScope()
     return this.pointerInput(maxSwipePx) {
-        detectHorizontalDragGestures(
-            onDragEnd = {
-                scope.launch {
-                    val target = if (offsetPx.value < -maxSwipePx * 0.32f) -maxSwipePx else 0f
-                    offsetPx.animateTo(target, androidx.compose.animation.core.spring(stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow))
-                }
-            },
-            onHorizontalDrag = { change, dragAmount ->
-                change.consume()
-                scope.launch {
-                    offsetPx.snapTo((offsetPx.value + dragAmount).coerceIn(-maxSwipePx, 0f))
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            var dragStarted = false
+            val drag = awaitHorizontalTouchSlopOrCancellation(down.id) { change, over ->
+                if (over < 0f || offsetPx.value < -1f) {
+                    dragStarted = true
+                    change.consume()
+                    scope.launch {
+                        offsetPx.snapTo((offsetPx.value + over).coerceIn(-maxSwipePx, 0f))
+                    }
                 }
             }
-        )
+            if (drag != null && dragStarted) {
+                horizontalDrag(drag.id) { change ->
+                    val dx = change.positionChange().x
+                    if (dx < 0f || offsetPx.value < 0f) {
+                        change.consume()
+                        scope.launch {
+                            offsetPx.snapTo((offsetPx.value + dx).coerceIn(-maxSwipePx, 0f))
+                        }
+                    }
+                }
+                scope.launch {
+                    val target = if (offsetPx.value < -maxSwipePx * 0.32f) -maxSwipePx else 0f
+                    offsetPx.animateTo(
+                        target,
+                        androidx.compose.animation.core.spring(
+                            stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow
+                        )
+                    )
+                }
+            }
+        }
     }
 }
+
+internal fun filterSelectableCategories(categories: List<CategoryModel>): List<CategoryModel> =
+    categories.filter { it.enabled }
 
 @Composable
 fun CategoryPickerDialog(
@@ -245,8 +287,13 @@ fun CategoryPickerDialog(
     onConfirm: (Long, Boolean) -> Unit, // categoryId, 是否标为不计入
     onExclude: (() -> Unit)? = null
 ) {
-    val options = remember(categories) { categories.filter { it.enabled && it.type == TxType.EXPENSE } }
-    var sel by remember(selectedId, options) { mutableStateOf(selectedId ?: options.firstOrNull()?.id) }
+    val options = remember(categories) { filterSelectableCategories(categories) }
+    var sel by remember(selectedId, options) {
+        mutableStateOf(
+            if (selectedId != null && options.any { it.id == selectedId }) selectedId
+            else options.firstOrNull()?.id
+        )
+    }
     var learnRule by remember { mutableStateOf(true) }
 
     AlertDialog(
@@ -263,10 +310,38 @@ fun CategoryPickerDialog(
             }
         },
         text = {
-            Column {
-                FlowRowCompat(options = options, selectedId = sel, onSelect = { sel = it })
-                Spacer(Modifier.height(12.dp))
-                Text("保存后将自动记住「商户 → 新分类」规则（可在规则页管理）", fontSize = 11.sp, color = InkSecondary)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                if (options.isEmpty()) {
+                    Text("当前类型暂无可用分类", fontSize = 12.sp, color = InkSecondary)
+                } else {
+                    FlowRowCompat(options = options, selectedId = sel, onSelect = { sel = it })
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { learnRule = !learnRule }
+                        .padding(vertical = 2.dp)
+                ) {
+                    Checkbox(
+                        checked = learnRule,
+                        onCheckedChange = { learnRule = it },
+                        colors = CheckboxDefaults.colors(checkedColor = MintPrimary)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        "保存后自动记住「商户 → 新分类」规则",
+                        fontSize = 11.5.sp,
+                        color = InkSecondary
+                    )
+                }
             }
         },
         confirmButton = {
@@ -296,7 +371,7 @@ private fun FlowRowCompat(options: List<CategoryModel>, selectedId: Long?, onSel
         verticalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
-        options.take(12).forEach { cat ->
+        options.forEach { cat ->
             val isSel = cat.id == selectedId
             Surface(
                 onClick = { onSelect(cat.id) },

@@ -39,6 +39,9 @@ interface TransactionDao {
     @Query("SELECT refund_of_tx_id AS parentId, SUM(amount_cents) AS total FROM transactions WHERE refund_of_tx_id IS NOT NULL GROUP BY refund_of_tx_id")
     suspend fun getRefundTotalsByParent(): List<ParentRefundSum>
 
+    @Query("SELECT * FROM transactions WHERE refund_of_tx_id = :parentId")
+    suspend fun getRefundsByParentSync(parentId: Long): List<TransactionEntity>
+
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(tx: TransactionEntity): Long
 
@@ -111,6 +114,15 @@ interface RawEventDao {
 
     @Query("SELECT * FROM raw_events ORDER BY id ASC")
     suspend fun getAllSync(): List<RawEventEntity>
+
+    @Query("SELECT * FROM raw_events ORDER BY id DESC LIMIT :limit")
+    suspend fun getLatestSync(limit: Int): List<RawEventEntity>
+
+    @Query("SELECT COUNT(*) FROM raw_events WHERE decision = 'IGNORE' AND linked_tx_id IS NULL AND captured_at < :cutoffMs")
+    suspend fun countPrunableIgnoredBefore(cutoffMs: Long): Int
+
+    @Query("DELETE FROM raw_events WHERE decision = 'IGNORE' AND linked_tx_id IS NULL AND captured_at < :cutoffMs")
+    suspend fun deletePrunableIgnoredBefore(cutoffMs: Long): Int
 
     @Query("SELECT COUNT(*) FROM raw_events")
     suspend fun countAll(): Int
@@ -210,6 +222,9 @@ interface BudgetDao {
 interface TombstoneDao {
     @Query("SELECT * FROM tombstones WHERE order_no = :orderNo LIMIT 1")
     suspend fun findByOrderNo(orderNo: String): TombstoneEntity?
+
+    @Query("SELECT * FROM tombstones WHERE content_hash = :contentHash LIMIT 1")
+    suspend fun findByContentHash(contentHash: String): TombstoneEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(t: TombstoneEntity): Long

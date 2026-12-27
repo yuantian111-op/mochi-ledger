@@ -26,28 +26,49 @@ object NotificationSourceCatalog {
 }
 
 /**
- * 附加来源通知的严格预筛：只放行「像一笔真实动账」的银行/支付 App 通知，
- * 过滤营销优惠、验证码、登录提醒等噪声，避免污染未识别通知箱。
+ * 附加来源通知的语境感知预筛：
+ * - 有明确动账完成词 + 金额时，不因尾缀营销/积分/优惠/还款成功等词误杀；
+ * - 仍严格拦截验证码、登录确认、账单已出、纯营销满减与提额等噪声。
  */
 object NotificationPrefilter {
-    private val MONEY_RE = Regex("(?:[¥￥]|RMB)\\s*[0-9]|[0-9][0-9,]*(?:\\.[0-9]{1,2})?\\s*元|(?:人民币|金额[:：]?)\\s*[0-9]")
+    private val MONEY_RE = Regex(
+        "(?:[¥￥]|RMB|CNY|USD|\\$)\\s*[0-9]|[0-9][0-9,]*(?:\\.[0-9]{1,2})?\\s*元|(?:人民币|金额[:：]?)\\s*[0-9]",
+        RegexOption.IGNORE_CASE
+    )
     private val VERB_WORDS = listOf(
         "消费", "支付成功", "付款成功", "已支付", "支付完成", "交易成功", "扣款", "扣费",
-        "支出", "转出", "入账", "到账", "收入", "退款", "交易提醒", "动账", "付款", "收款", "转入", "汇入"
+        "支出", "转出", "入账", "到账", "收入", "退款", "交易提醒", "动账", "付款", "收款", "转入", "汇入",
+        "还款成功", "自动还款"
     )
-    private val NOISE_WORDS = listOf(
-        "验证码", "校验码", "动态码", "动态密码", "登录", "登陆", "异地", "优惠", "立减", "满减",
-        "活动", "抽奖", "领取", "额度提升", "提额", "邀请", "年利率", "理财", "基金", "推荐",
-        "积分", "签到", "红包封面", "直播", "新品", "分期低至", "手续费优惠", "账单已出", "本期账单",
-        "还款成功", "自动还款", "还款提醒", "待还款", "账单日", "最低还款"
+    private val STRONG_COMPLETED_VERBS = listOf(
+        "支付成功", "付款成功", "已支付", "支付完成", "交易成功", "扣款成功", "已扣款", "扣费成功",
+        "收款成功", "收款到账", "已到账", "退款成功", "已退款", "原路退回", "已支出", "成功消费",
+        "刷卡消费", "交易金额", "实付", "实扣", "还款成功", "自动还款"
+    )
+    private val STRONG_COMPLETED_RE = Regex(
+        "(?:消费|支出|扣款|入账|到账|转出|转入|汇入|退款)\\s*(?:人民币|RMB|CNY|USD|[¥￥\\$])?\\s*[0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?\\s*(?:元)?",
+        RegexOption.IGNORE_CASE
+    )
+    private val HARD_NOISE_WORDS = listOf(
+        "验证码", "校验码", "动态码", "动态密码", "异地", "登录确认", "登陆确认",
+        "抽奖", "额度提升", "提额", "年利率", "红包封面", "直播",
+        "分期低至", "手续费优惠", "账单已出", "本期账单", "还款提醒", "待还款", "账单日", "最低还款"
+    )
+    private val SOFT_NOISE_WORDS = listOf(
+        "登录", "登陆", "优惠", "立减", "满减", "活动", "领取", "邀请",
+        "理财", "基金", "推荐", "积分", "签到", "新品"
     )
 
     fun looksLikeTransactionNotification(title: String, content: String): Boolean {
         val text = (title + "\n" + content).trim()
         if (text.isEmpty()) return false
-        if (NOISE_WORDS.any { text.contains(it) }) return false
-        if (!VERB_WORDS.any { text.contains(it, ignoreCase = true) }) return false
+        if (HARD_NOISE_WORDS.any { text.contains(it) }) return false
         if (!MONEY_RE.containsMatchIn(text)) return false
+        if (!VERB_WORDS.any { text.contains(it, ignoreCase = true) }) return false
+
+        val hasStrongCompleted = STRONG_COMPLETED_VERBS.any { text.contains(it, ignoreCase = true) } ||
+            STRONG_COMPLETED_RE.containsMatchIn(text)
+        if (!hasStrongCompleted && SOFT_NOISE_WORDS.any { text.contains(it) }) return false
         return true
     }
 }

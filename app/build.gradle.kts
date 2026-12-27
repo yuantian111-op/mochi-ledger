@@ -22,8 +22,8 @@ android {
         applicationId = "com.mochi.ledger"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.8.1"
+        versionCode = 12
+        versionName = "0.8.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             // 只打 64 位（真机 arm64-v8a + 模拟器 x86_64），控制离线 OCR 原生库体积
@@ -58,6 +58,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     compileOptions {

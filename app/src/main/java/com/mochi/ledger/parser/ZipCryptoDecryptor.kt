@@ -14,6 +14,10 @@ class ZipFormatException(message: String) : Exception(message)
  * 通过解析中央目录获取偏移与 CRC/压缩后大小，不依赖本地头中的 size 字段。
  */
 object ZipCryptoDecryptor {
+    const val DEFAULT_MAX_ENTRY_BYTES = 20 * 1024 * 1024
+    const val DEFAULT_MAX_TOTAL_BYTES = 20L * 1024 * 1024
+    const val DEFAULT_MAX_ENTRY_COUNT = 64
+
     private val CRC_TABLE = IntArray(256) { n ->
         var c = n
         repeat(8) { c = if (c and 1 != 0) (0xEDB88320.toInt() xor (c ushr 1)) else (c ushr 1) }
@@ -64,13 +68,38 @@ object ZipCryptoDecryptor {
         throw ZipFormatException("不是有效的 ZIP 文件（找不到中央目录结尾标识）")
     }
 
-    fun extractFiles(zipBytes: ByteArray, password: String): Map<String, ByteArray> {
+    private fun validateEntryPath(name: String) {
+        if (name.isBlank() || name.contains('\u0000')) {
+            throw ZipFormatException("ZIP 条目文件名无效")
+        }
+        if (name.startsWith("/") || Regex("^[A-Za-z]:").containsMatchIn(name)) {
+            throw ZipFormatException("ZIP 条目包含不安全的绝对路径：$name")
+        }
+        if (name.split('/').any { it == ".." }) {
+            throw ZipFormatException("ZIP 条目包含不安全的路径穿越：$name")
+        }
+    }
+
+    fun extractFiles(
+        zipBytes: ByteArray,
+        password: String,
+        maxEntryBytes: Int = DEFAULT_MAX_ENTRY_BYTES,
+        maxTotalBytes: Long = DEFAULT_MAX_TOTAL_BYTES,
+        maxEntryCount: Int = DEFAULT_MAX_ENTRY_COUNT
+    ): Map<String, ByteArray> {
         val eocd = findEocd(zipBytes)
         val entryCount = u16(zipBytes, eocd + 10)
-        val cdOffset = u32(zipBytes, eocd + 16).toInt()
-        if (cdOffset <= 0 || cdOffset >= zipBytes.size) throw ZipFormatException("ZIP 中央目录偏移异常")
+        if (entryCount > maxEntryCount) {
+            throw ZipFormatException("ZIP 条目数量超过安全上限（最多 $maxEntryCount 个）")
+        }
+        val cdOffsetLong = u32(zipBytes, eocd + 16)
+        if (cdOffsetLong <= 0L || cdOffsetLong >= zipBytes.size.toLong()) {
+            throw ZipFormatException("ZIP 中央目录偏移异常")
+        }
+        val cdOffset = cdOffsetLong.toInt()
 
         val result = linkedMapOf<String, ByteArray>()
+        var totalUncompressedBytes = 0L
         var pos = cdOffset
         for (idx in 0 until entryCount) {
             if (pos + 46 > zipBytes.size || u32(zipBytes, pos) != 0x02014b50L) {
@@ -80,41 +109,66 @@ object ZipCryptoDecryptor {
             val method = u16(zipBytes, pos + 10)
             val modTime = u16(zipBytes, pos + 12)
             val crcExpected = u32(zipBytes, pos + 16)
-            val compSize = u32(zipBytes, pos + 20).toInt()
-            val uncompSize = u32(zipBytes, pos + 24).toInt()
+            val compSizeLong = u32(zipBytes, pos + 20)
+            val uncompSizeLong = u32(zipBytes, pos + 24)
             val fnLen = u16(zipBytes, pos + 28)
             val extraLen = u16(zipBytes, pos + 30)
             val commentLen = u16(zipBytes, pos + 32)
-            val localOffset = u32(zipBytes, pos + 42).toInt()
+            val localOffsetLong = u32(zipBytes, pos + 42)
+            if (compSizeLong > Int.MAX_VALUE || localOffsetLong > Int.MAX_VALUE) {
+                throw ZipFormatException("ZIP 条目长度异常")
+            }
+            if (pos + 46 + fnLen > zipBytes.size) {
+                throw ZipFormatException("ZIP 文件名长度越界")
+            }
 
             val nameBytes = zipBytes.copyOfRange(pos + 46, pos + 46 + fnLen)
             val isUtf8 = (flag and 0x800) != 0
             val name = String(nameBytes, if (isUtf8) Charsets.UTF_8 else charset("GB18030")).replace('\\', '/')
             pos += 46 + fnLen + extraLen + commentLen
 
+            validateEntryPath(name)
             if (name.endsWith("/")) continue // 跳过目录项
-            if ((flag and 0x1) == 0) {
-                // 未加密条目（部分 zip 混合打包），直接按未加密方式读取
-                result[name] = readEntry(zipBytes, localOffset, compSize, method, uncompSize, crcExpected, flag, modTime, null)
-            } else {
-                result[name] = readEntry(zipBytes, localOffset, compSize, method, uncompSize, crcExpected, flag, modTime, password.toByteArray(Charsets.UTF_8))
+            if (uncompSizeLong > maxEntryBytes.toLong()) {
+                throw ZipFormatException("ZIP 单文件解压大小超过上限（${maxEntryBytes / (1024 * 1024)} MB）：$name")
             }
+            val remainingTotal = (maxTotalBytes - totalUncompressedBytes).coerceAtLeast(0L)
+            val allowedEntryBytes = minOf(maxEntryBytes.toLong(), remainingTotal).toInt()
+            if (allowedEntryBytes <= 0 && uncompSizeLong > 0L) {
+                throw ZipFormatException("ZIP 解压总大小超过上限（${maxTotalBytes / (1024 * 1024)} MB）")
+            }
+
+            val plain = if ((flag and 0x1) == 0) {
+                // 未加密条目（部分 zip 混合打包），直接按未加密方式读取
+                readEntry(zipBytes, localOffsetLong.toInt(), compSizeLong.toInt(), method, uncompSizeLong.toInt(), crcExpected, flag, modTime, null, allowedEntryBytes)
+            } else {
+                readEntry(zipBytes, localOffsetLong.toInt(), compSizeLong.toInt(), method, uncompSizeLong.toInt(), crcExpected, flag, modTime, password.toByteArray(Charsets.UTF_8), allowedEntryBytes)
+            }
+            totalUncompressedBytes += plain.size.toLong()
+            if (totalUncompressedBytes > maxTotalBytes) {
+                throw ZipFormatException("ZIP 解压总大小超过上限（${maxTotalBytes / (1024 * 1024)} MB）")
+            }
+            result[name] = plain
         }
         return result
     }
 
     private fun readEntry(
         data: ByteArray, localOffset: Int, compSize: Int, method: Int, uncompSize: Int,
-        crcExpected: Long, flag: Int, modTime: Int, password: ByteArray?
+        crcExpected: Long, flag: Int, modTime: Int, password: ByteArray?, maxAllowedBytes: Int
     ): ByteArray {
-        if (localOffset + 30 > data.size || u32(data, localOffset) != 0x04034b50L) {
+        if (localOffset < 0 || localOffset + 30 > data.size || u32(data, localOffset) != 0x04034b50L) {
             throw ZipFormatException("ZIP 本地文件头损坏")
         }
         val lfn = u16(data, localOffset + 26)
         val lex = u16(data, localOffset + 28)
-        val dataStart = localOffset + 30 + lfn + lex
-        val dataEnd = dataStart + compSize
-        if (dataEnd > data.size) throw ZipFormatException("ZIP 条目数据越界")
+        val dataStartLong = localOffset.toLong() + 30L + lfn.toLong() + lex.toLong()
+        val dataEndLong = dataStartLong + compSize.toLong()
+        if (dataStartLong < 0L || dataEndLong > data.size.toLong()) {
+            throw ZipFormatException("ZIP 条目数据越界")
+        }
+        val dataStart = dataStartLong.toInt()
+        val dataEnd = dataEndLong.toInt()
 
         val rawPayload: ByteArray
         if (password != null) {
@@ -136,22 +190,38 @@ object ZipCryptoDecryptor {
         }
 
         val plain: ByteArray = when (method) {
-            0 -> rawPayload
+            0 -> {
+                if (rawPayload.size > maxAllowedBytes) {
+                    throw ZipFormatException("ZIP 解压内容超过安全上限，疑似 Zip Bomb")
+                }
+                rawPayload
+            }
             8 -> {
+                val inflater = Inflater(true)
                 try {
-                    val inflater = Inflater(true)
-                    InflaterInputStream(ByteArrayInputStream(rawPayload), inflater).use { ins ->
-                        val out = ByteArrayOutputStreamCompat(uncompSize)
-                        val buf = ByteArray(4096)
-                        var n = ins.read(buf)
-                        while (n >= 0) {
-                            out.write(buf, 0, n)
-                            n = ins.read(buf)
+                    ByteArrayInputStream(rawPayload).use { bais ->
+                        InflaterInputStream(bais, inflater).use { ins ->
+                            val out = ByteArrayOutputStreamCompat(minOf(uncompSize, maxAllowedBytes))
+                            val buf = ByteArray(4096)
+                            var written = 0L
+                            while (true) {
+                                val n = ins.read(buf)
+                                if (n < 0) break
+                                written += n.toLong()
+                                if (written > maxAllowedBytes.toLong()) {
+                                    throw ZipFormatException("ZIP 解压内容超过安全上限，疑似 Zip Bomb")
+                                }
+                                out.write(buf, 0, n)
+                            }
+                            out.toByteArray()
                         }
-                        out.toByteArray()
                     }
+                } catch (e: ZipFormatException) {
+                    throw e
                 } catch (e: Exception) {
                     throw ZipFormatException("解压数据流失败：${e.message}")
+                } finally {
+                    inflater.end()
                 }
             }
             else -> throw ZipFormatException("暂不支持的 ZIP 压缩方式：$method（仅支持标准 Deflate/Store）")

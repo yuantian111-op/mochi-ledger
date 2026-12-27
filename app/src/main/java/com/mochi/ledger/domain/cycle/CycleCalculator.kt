@@ -1,7 +1,6 @@
 package com.mochi.ledger.domain.cycle
 
 import java.time.Instant
-import java.time.LocalDate
 import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -70,6 +69,7 @@ object CycleCalculator {
     }
 
     fun shiftWindow(w: CycleWindow, offset: Int, paydayEnabled: Boolean, d: Int, zone: ZoneId = ZONE_SHANGHAI): CycleWindow {
+        if (offset == 0) return w
         var cur = w
         if (offset < 0) {
             var k = 0
@@ -87,7 +87,7 @@ object CycleCalculator {
         return cur
     }
 
-    fun last6Windows(current: CycleWindow, paydayEnabled: Boolean, d: Int): List<CycleWindow> {
-        return (-5..0).map { shiftWindow(current, it, paydayEnabled, d) }
+    fun last6Windows(current: CycleWindow, paydayEnabled: Boolean, d: Int, zone: ZoneId = ZONE_SHANGHAI): List<CycleWindow> {
+        return (-5..0).map { shiftWindow(current, it, paydayEnabled, d, zone) }
     }
 }

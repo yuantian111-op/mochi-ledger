@@ -6,6 +6,7 @@ import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
 
 object BackupCrypto {
     private val MAGIC = byteArrayOf('M'.code.toByte(), 'C'.code.toByte(), 'B'.code.toByte(), 'K'.code.toByte(), '0'.code.toByte(), '1'.code.toByte())
@@ -18,7 +19,11 @@ object BackupCrypto {
 
     private fun deriveKey(password: CharArray, salt: ByteArray): ByteArray {
         val spec = PBEKeySpec(password, salt, ITERATIONS, 256)
-        return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        return try {
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+        }
     }
 
     fun encrypt(plainText: String, password: CharArray): ByteArray {
@@ -26,14 +31,19 @@ object BackupCrypto {
         val salt = ByteArray(SALT_LEN).also { random.nextBytes(it) }
         val iv = ByteArray(IV_LEN).also { random.nextBytes(it) }
         val keyBytes = deriveKey(password, salt)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, javax.crypto.spec.SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
-        val cipherBytes = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
-        return MAGIC + salt + iv + cipherBytes
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
+            val cipherBytes = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
+            MAGIC + salt + iv + cipherBytes
+        } finally {
+            keyBytes.fill(0)
+        }
     }
 
     @Throws(AEADBadTagException::class, IllegalArgumentException::class)
     fun decrypt(container: ByteArray, password: CharArray): String {
+        require(password.isNotEmpty()) { "备份口令不能为空" }
         if (container.size < HEADER_LEN + 16) throw IllegalArgumentException("备份文件长度不足或已损坏")
         for (i in MAGIC.indices) {
             if (container[i] != MAGIC[i]) throw IllegalArgumentException("不是有效的 MCBK01 备份文件（文件头不匹配）")
@@ -42,9 +52,13 @@ object BackupCrypto {
         val iv = container.copyOfRange(6 + SALT_LEN, HEADER_LEN)
         val cipherBytes = container.copyOfRange(HEADER_LEN, container.size)
         val keyBytes = deriveKey(password, salt)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, javax.crypto.spec.SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
-        val plain = cipher.doFinal(cipherBytes) // 口令错误时抛 AEADBadTagException
-        return String(plain, Charsets.UTF_8)
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
+            val plain = cipher.doFinal(cipherBytes) // 口令错误时抛 AEADBadTagException
+            String(plain, Charsets.UTF_8)
+        } finally {
+            keyBytes.fill(0)
+        }
     }
 }

@@ -24,13 +24,35 @@ import com.mochi.ledger.ui.AppViewModel
 import com.mochi.ledger.ui.screens.*
 import com.mochi.ledger.ui.theme.*
 
+data class NavRequest(
+    val seq: Long,
+    val openTab: String?,
+    val openTxId: Long
+)
+
 class MainActivity : ComponentActivity() {
     private val sharedImportState = androidx.compose.runtime.mutableStateOf<Pair<ByteArray, String>?>(null)
     private val sharedImageState = androidx.compose.runtime.mutableStateOf<ByteArray?>(null)
+    private val navRequestState = androidx.compose.runtime.mutableStateOf<NavRequest?>(null)
+    private var navSeq = 0L
 
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
+        handleNavIntent(intent)
         handleShareIntent(intent)
+    }
+
+    private fun handleNavIntent(intent: android.content.Intent?) {
+        if (intent == null) return
+        val tab = intent.getStringExtra("extra_open_tab")
+        val txId = intent.getLongExtra("extra_open_tx_id", -1L)
+        if (!tab.isNullOrBlank() || txId > 0L) {
+            navSeq += 1L
+            navRequestState.value = NavRequest(seq = navSeq, openTab = tab, openTxId = txId)
+            intent.removeExtra("extra_open_tab")
+            intent.removeExtra("extra_open_tx_id")
+        }
     }
 
     private fun isImageShare(intent: android.content.Intent, uri: android.net.Uri, name: String): Boolean {
@@ -50,7 +72,10 @@ class MainActivity : ComponentActivity() {
                 intent.getParcelableExtra(android.content.Intent.EXTRA_STREAM)
             }
             if (uri != null) {
-                if (uri.scheme != android.content.ContentResolver.SCHEME_CONTENT) return
+                if (uri.scheme != android.content.ContentResolver.SCHEME_CONTENT) {
+                    android.widget.Toast.makeText(this, "不支持的分享来源，请选择文件或相册图片", android.widget.Toast.LENGTH_LONG).show()
+                    return
+                }
                 lifecycleScope.launch {
                     val bytes = try { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         com.mochi.ledger.data.sync.DownloadSyncHelper.readFileBytes(this@MainActivity, uri)
@@ -68,19 +93,27 @@ class MainActivity : ComponentActivity() {
             if (!text.isNullOrBlank() && text.contains(",")) {
                 sharedImportState.value = text.toByteArray(Charsets.UTF_8) to "分享文本账单.csv"
             }
-        } catch (e: Exception) { }
+        } catch (e: Exception) {
+            android.util.Log.w("MainActivity", "Failed to handle share intent", e)
+            android.widget.Toast.makeText(
+                this,
+                "无法处理分享内容，请确认文件或文本格式正确",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val container = (application as MochiApp).container
-        val openTab = intent.getStringExtra("extra_open_tab")
-        val openTxId = intent.getLongExtra("extra_open_tx_id", -1L)
-        handleShareIntent(intent)
+        if (savedInstanceState == null) {
+            handleNavIntent(intent)
+            handleShareIntent(intent)
+        }
 
         setContent {
             MochiTheme {
-                MochiRoot(container, openTab, openTxId, sharedImportState, sharedImageState)
+                MochiRoot(container, navRequestState, sharedImportState, sharedImageState)
             }
         }
     }
@@ -89,15 +122,22 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun MochiRoot(
     container: AppContainer,
-    openTab: String?,
-    openTxId: Long,
+    navRequest: androidx.compose.runtime.MutableState<NavRequest?>,
     sharedImport: androidx.compose.runtime.MutableState<Pair<ByteArray, String>?>,
     sharedImage: androidx.compose.runtime.MutableState<ByteArray?> = androidx.compose.runtime.mutableStateOf(null)
 ) {
     val navController = rememberNavController()
-    val vm: AppViewModel = viewModel(factory = AppViewModel.factory(container))
-    val state by vm.uiState.collectAsStateWithLifecycle()
     val context = androidx.compose.ui.platform.LocalContext.current
+    val vm: AppViewModel = viewModel(factory = AppViewModel.factory(container, context.applicationContext))
+    val state by vm.uiState.collectAsStateWithLifecycle()
+    val snackbarHostState = remember { SnackbarHostState() }
+    LaunchedEffect(vm) {
+        vm.uiMessages.collect { msg ->
+            if (msg.isNotBlank()) {
+                snackbarHostState.showSnackbar(message = msg, duration = SnackbarDuration.Short)
+            }
+        }
+    }
 
     var showCsv by remember { mutableStateOf(false) }
     var showPrivacy by remember { mutableStateOf(false) }
@@ -117,27 +157,89 @@ fun MochiRoot(
     }
 
     val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val latestKeepAliveEnabled by rememberUpdatedState(state.settings.keepAliveForegroundEnabled)
+    var lastObservedListenerPermission by remember { mutableStateOf<Boolean?>(null) }
     DisposableEffect(owner, vm) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                 vm.refreshPermissionState(context)
-                com.mochi.ledger.capture.TxNotificationListenerService.recover(context, scanIfLive = true)
+                com.mochi.ledger.capture.TxNotificationListenerService.recover(
+                    context,
+                    com.mochi.ledger.capture.RecoveryTrigger.APP_RESUME,
+                    scanIfLive = true
+                )
+                val appCtx = context.applicationContext
+                com.mochi.ledger.capture.ListenerWatchdog.syncSchedule(appCtx)
+                val permissionGranted = com.mochi.ledger.capture.ListenerHealthMonitor.isListenerPermissionGranted(appCtx)
+                val permissionChanged = lastObservedListenerPermission != permissionGranted
+                lastObservedListenerPermission = permissionGranted
+                val keepAliveRunning = com.mochi.ledger.capture.ListenerKeepAliveService.isRunning.value
+                if (permissionChanged || !keepAliveRunning || !latestKeepAliveEnabled) {
+                    com.mochi.ledger.capture.ListenerKeepAliveService.sync(
+                        appCtx,
+                        latestKeepAliveEnabled,
+                        fromForeground = true
+                    )
+                }
             }
         }
         owner.lifecycle.addObserver(observer)
         onDispose { owner.lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(Unit) {
-        if (!openTab.isNullOrBlank()) navController.navigate(openTab) { launchSingleTop = true }
-        if (openTxId > 0L) navController.navigate("detail/$openTxId") { launchSingleTop = true }
+    LaunchedEffect(navRequest.value?.seq) {
+        val req = navRequest.value ?: return@LaunchedEffect
+        val tab = req.openTab
+        if (!tab.isNullOrBlank()) {
+            if (tab in setOf("home", "stats", "budget", "settings")) {
+                navController.navigate(tab) {
+                    popUpTo(navController.graph.startDestinationId) { saveState = true }
+                    launchSingleTop = true
+                    restoreState = true
+                }
+            } else {
+                navController.navigate(tab) { launchSingleTop = true }
+            }
+        }
+        if (req.openTxId > 0L) {
+            navController.navigate("detail/${req.openTxId}") { launchSingleTop = true }
+        }
+        if (navRequest.value?.seq == req.seq) {
+            navRequest.value = null
+        }
     }
 
     val backEntry by navController.currentBackStackEntryAsState()
     val route = backEntry?.destination?.route ?: "home"
     val isMainTab = route in setOf("home", "stats", "budget", "settings")
 
-    Column(modifier = Modifier.fillMaxSize().background(BgApp).statusBarsPadding()) {
-        Box(modifier = Modifier.weight(1f)) {
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        containerColor = BgApp,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        snackbarHost = {
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = if (isMainTab) Modifier else Modifier.navigationBarsPadding()
+            )
+        },
+        bottomBar = {
+            if (isMainTab) {
+                MochiBottomBar(currentRoute = route) { dest ->
+                    navController.navigate(dest) {
+                        popUpTo(navController.graph.startDestinationId) { saveState = true }
+                        launchSingleTop = true
+                        restoreState = true
+                    }
+                }
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .padding(bottom = innerPadding.calculateBottomPadding())
+        ) {
             NavHost(navController = navController, startDestination = "home") {
                 composable("home") {
                     HomeScreen(
@@ -159,7 +261,8 @@ fun MochiRoot(
                         onOpenRules = { navController.navigate("rules") },
                         onOpenPrivacy = { showPrivacy = true },
                         onOpenCaptureBox = { navController.navigate("capturebox") },
-                        onOpenAutoSync = { navController.navigate("autosync") }
+                        onOpenAutoSync = { navController.navigate("autosync") },
+                        onOpenDiagnostics = { navController.navigate("diagnostics") }
                     )
                 }
                 composable("detail/{txId}") { entry ->
@@ -169,20 +272,29 @@ fun MochiRoot(
                 composable("unparsed") { UnparsedScreen(vm = vm, state = state, onBack = { navController.popBackStack() }) }
                 composable("rules") { RulesScreen(vm = vm, state = state, onBack = { navController.popBackStack() }) }
                 composable("capturebox") { CaptureBoxScreen(vm = vm, onBack = { navController.popBackStack() }) }
-                composable("autosync") { AutoSyncScreen(vm = vm, state = state, onBack = { navController.popBackStack() }) }
+                composable("autosync") {
+                    AutoSyncScreen(
+                        vm = vm,
+                        state = state,
+                        onBack = { navController.popBackStack() },
+                        onOpenDiagnostics = { navController.navigate("diagnostics") }
+                    )
+                }
+                composable("diagnostics") {
+                    DiagnosticScreen(
+                        vm = vm,
+                        state = state,
+                        onBack = { navController.popBackStack() }
+                    )
+                }
                 composable("category/{catId}") { entry ->
                     val id = entry.arguments?.getString("catId")?.toLongOrNull() ?: 0L
-                    CategoryTxScreen(catId = id, state = state, onBack = { navController.popBackStack() })
-                }
-            }
-        }
-
-        if (isMainTab) {
-            MochiBottomBar(currentRoute = route) { dest ->
-                navController.navigate(dest) {
-                    popUpTo(navController.graph.startDestinationId) { saveState = true }
-                    launchSingleTop = true
-                    restoreState = true
+                    CategoryTxScreen(
+                        catId = id,
+                        state = state,
+                        onBack = { navController.popBackStack() },
+                        onOpenDetail = { txId -> navController.navigate("detail/$txId") }
+                    )
                 }
             }
         }
@@ -209,7 +321,7 @@ fun MochiRoot(
 
 @Composable
 private fun MochiBottomBar(currentRoute: String, onSelect: (String) -> Unit) {
-    Surface(color = CardBg, shadowElevation = 6.dp) {
+    Surface(modifier = Modifier.fillMaxWidth(), color = CardBg, shadowElevation = 6.dp) {
         Row(
             modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 8.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceAround

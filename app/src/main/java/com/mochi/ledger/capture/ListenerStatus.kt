@@ -26,3 +26,51 @@ enum class ListenerStatus(val title: String, val binding: String, val hint: Stri
         }
     }
 }
+
+enum class RecoveryTrigger {
+    SYSTEM_EVENT,
+    WATCHDOG,
+    APP_RESUME,
+    USER_MANUAL,
+    USER_FORCE_RESET
+}
+
+data class ListenerHealthState(
+    val permissionGranted: Boolean = false,
+    val componentEnabled: Boolean = true,
+    val connected: Boolean = false,
+    val retryState: RetryState = RetryState.IDLE,
+    val ignoringBatteryOptimizations: Boolean = true,
+    val restrictedSettingsSuspected: Boolean = false,
+    val lastConnectedAt: Long = 0L,
+    val lastScanStatus: String = "",
+    val lastError: String? = null,
+    val isSystemBound: Boolean = false,
+    val isErrorCritical: Boolean = false
+) {
+    val status: ListenerStatus
+        get() = ListenerStatus.of(permissionGranted && componentEnabled, connected, retryState)
+    val isLive: Boolean get() = status == ListenerStatus.LIVE
+}
+
+enum class CaptureDropReason {
+    PARSED_NEW,
+    PARSED_MERGE,
+    DUPLICATE_REPLAY,
+    REJECT_NOISE,
+    TITLE_MISMATCH,
+    NO_AMOUNT,
+    NO_RULE_MATCH,
+    GROUP_SUMMARY_SKIPPED,
+    EMPTY_CONTENT,
+    EXCEPTION
+}
+
+data class CaptureDiagnosticRecord(
+    val timestampMs: Long,
+    val packageName: String,
+    val titlePreview: String,
+    val bodyPreview: String,
+    val reason: CaptureDropReason,
+    val detail: String
+)

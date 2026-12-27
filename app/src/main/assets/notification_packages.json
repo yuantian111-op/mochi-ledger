@@ -23,6 +23,11 @@
     { "pkg": "com.jd.jrapp", "label": "京东金融" },
     { "pkg": "com.sankuai.meituan", "label": "美团" },
     { "pkg": "com.xunmeng.pinduoduo", "label": "拼多多" },
-    { "pkg": "com.taobao.taobao", "label": "淘宝" }
+    { "pkg": "com.taobao.taobao", "label": "淘宝" },
+    { "pkg": "com.android.mms", "label": "系统短信" },
+    { "pkg": "com.google.android.apps.messaging", "label": "信息" },
+    { "pkg": "com.huawei.mms", "label": "华为信息" },
+    { "pkg": "com.hihonor.mms", "label": "荣耀信息" },
+    { "pkg": "com.samsung.android.messaging", "label": "三星信息" }
   ]
 }

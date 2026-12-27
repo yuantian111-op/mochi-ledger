@@ -32,9 +32,19 @@ data class ScreenBillItem(
 object ScreenBillParser {
     private val ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
 
-    // 金额节点：整串（去空格）是数字金额（可带 ¥/￥、正负号、逗号、元后缀）
-    private val AMOUNT_NODE_RE = Regex("^[+\\-−]?[¥￥]?\\s*[0-9]{1,6}(?:,[0-9]{3})*\\.[0-9]{2}\\s*元?$")
-    private val AMOUNT_VALUE_RE = Regex("([0-9]{1,6}(?:,[0-9]{3})*\\.[0-9]{2})")
+    // 金额节点：整串（去空格）是数字金额（可带 ¥/￥/RMB、正负号、逗号、元后缀）
+    private val AMOUNT_NODE_RE = Regex("^[+\\-−]?\\s*(?:[¥￥]|RMB|CNY)?\\s*[0-9]{1,7}(?:,[0-9]{3})*\\.[0-9]{2}\\s*元?$", RegexOption.IGNORE_CASE)
+    private val AMOUNT_VALUE_RE = Regex("([0-9]{1,7}(?:,[0-9]{3})*\\.[0-9]{2})")
+    private val PAID_LABEL_WORDS = listOf("实付金额", "实付", "实扣金额", "实扣", "实际支付", "实际扣款", "合计实付", "应付金额")
+    private val INTERFERENCE_LABEL_WORDS = listOf(
+        "原价", "商品总价", "订单金额", "优惠金额", "已优惠", "优惠", "立减", "满减", "抵扣",
+        "已省", "节省", "红包抵扣", "券抵扣", "代金券", "余额", "可用余额", "剩余额度", "可用额度", "返现"
+    )
+    private val METADATA_PREFIXES = listOf(
+        "支付方式", "付款方式", "交易时间", "支付时间", "创建时间", "单号", "交易单号", "商户单号",
+        "订单号", "商品说明", "当前状态", "收款方", "付款方", "转账备注", "备注", "账单详情",
+        "原价", "优惠", "立减", "满减", "抵扣", "实付", "实扣", "已优惠", "已省"
+    )
 
     private val NOISE_EXACT = setOf(
         "账单", "账单记录", "交易记录", "全部", "全部类型", "筛选", "全部账单", "月份", "年账单",
@@ -65,21 +75,44 @@ object ScreenBillParser {
             if (t.isEmpty()) null else n.copy(text = t)
         }.filter { it.top > 40 } // 略过极顶部系统状态栏
 
-        val amountAnchors = cleaned.filter {
+        val rawAmountAnchors = cleaned.filter {
             val compact = it.text.replace(" ", "")
             AMOUNT_NODE_RE.matches(compact) && AMOUNT_VALUE_RE.find(compact)?.groupValues?.get(1)?.let { num ->
-                // 排除纯序号 01.00？一般不会，但排除月份年份金额 2026.00 等
+                // 排除年份误识金额 2026.00 等
                 !(num.startsWith("20") && num.endsWith(".00") && num.length >= 7)
             } == true
         }.sortedBy { it.top }
 
+        // 对齐 NotificationParser 锚定思想：剔除同行/内联标为原价/优惠/立减/抵扣/余额的干扰金额；若存在「实付/实扣」锚点则优先保留实付
+        val labeledInlinePaid = cleaned.filter { n ->
+            val t = n.text.trim()
+            PAID_LABEL_WORDS.any { t.contains(it) } && AnchoredAmountExtractor.extract(t) != null
+        }
+        val filteredStandalone = filterInterferenceAmountNodes(rawAmountAnchors, cleaned)
+        val amountAnchors = when {
+            labeledInlinePaid.isNotEmpty() -> {
+                // 单卡片内实付金额与原价/优惠并存：优先使用实付锚点
+                val preferred = if (filteredStandalone.any { isRowLabeled(it, cleaned, PAID_LABEL_WORDS) }) {
+                    filteredStandalone.filter { isRowLabeled(it, cleaned, PAID_LABEL_WORDS) }
+                } else {
+                    labeledInlinePaid
+                }
+                preferred.sortedBy { it.top }
+            }
+            filteredStandalone.isNotEmpty() -> filteredStandalone
+            else -> emptyList()
+        }
+
         if (amountAnchors.isEmpty()) return emptyList()
+
+        val allAmountLikeNodes = (rawAmountAnchors + labeledInlinePaid).toSet()
 
         // 左列文本块聚类：同一卡片内多行文字（商户/类型/时间）行距小，卡片间行距大；纯日期分组头独立隔断
         data class LeftBlock(val minTop: Int, val maxBottom: Int)
         val leftTexts = cleaned.filter { n ->
-            n.left < screenWidth * 0.55 && n !in amountAnchors &&
-                !isPureGroupHeader(n.text.replace(" ", ""))
+            n.left < screenWidth * 0.55 && n !in allAmountLikeNodes &&
+                !isPureGroupHeader(n.text.replace(" ", "")) &&
+                !isAmountLabelLine(n.text)
         }.sortedBy { it.top }
         val blocks = mutableListOf<LeftBlock>()
         for (n in leftTexts) {
@@ -103,7 +136,7 @@ object ScreenBillParser {
             val nextTop = amountAnchors.getOrNull(i + 1)?.top
             var winTop = prevTop?.let { (it + anchor.top) / 2 } ?: (anchor.top - 160).coerceAtLeast(0)
             var winBottom = nextTop?.let { (it + anchor.top) / 2 } ?: (anchor.bottom + 170)
-            if (blocks.isNotEmpty()) {
+            if (amountAnchors.size > 1 && blocks.isNotEmpty()) {
                 // 选择与当前金额锚点重叠最多（其次中心距离最近）的左列卡片块
                 val cmp = compareByDescending<LeftBlock> {
                     val lo = maxOf(it.minTop, anchor.top)
@@ -113,18 +146,24 @@ object ScreenBillParser {
                 val bestBlock = blocks.sortedWith(cmp).first()
                 winTop = bestBlock.minTop - 10
                 winBottom = bestBlock.maxBottom + 10
+            } else if (amountAnchors.size == 1 && cleaned.any { isAmountLabelLine(it.text) }) {
+                // 单卡片详情页含原价/优惠/实付：覆盖整个详情区域
+                winTop = (cleaned.minOf { it.top } - 10).coerceAtLeast(0)
+                winBottom = cleaned.maxOf { it.bottom } + 10
             }
 
             val inWin = cleaned.filter { n ->
-                n.centerY in winTop until winBottom && n.text != anchor.text
+                n.centerY in winTop until winBottom &&
+                    n !== anchor &&
+                    n.text != anchor.text &&
+                    n !in allAmountLikeNodes
             }.sortedWith(compareBy({ it.top }, { it.left }))
 
             val texts = inWin.map { it.text }
 
             // 方向与状态识别
             val amtText = anchor.text
-            val joined = texts.joinToString(" ")
-            val isClosed = texts.any { it.contains("交易关闭") || it.contains("已撤销") || it.contains("支付失败") }
+            val isClosed = texts.any { it.contains("交易关闭") || it.contains("已撤销") || it.contains("支付失败") || it.contains("已全额退款") || it.contains("等待付款") }
             val isRefund = texts.any { it.contains("退款") && !it.contains("退款申请中") }
 
             val kind: ParsedKind = when {
@@ -140,27 +179,30 @@ object ScreenBillParser {
             val headerDate = findNearestGroupDate(cleaned, anchor.top)
             val occurredAt = resolveTime(texts, dateStr, headerDate, refTimeMs)
 
-            val amountCents = AMOUNT_VALUE_RE.find(amtText)?.let { MoneyUtils.parseToCents(it.groupValues[1]) } ?: 0L
+            val amountCents = AnchoredAmountExtractor.extract(amtText)
+                ?: AMOUNT_VALUE_RE.find(amtText)?.let { MoneyUtils.parseAbsToCents(it.groupValues[1]) }
+                ?: 0L
             if (amountCents <= 0L) continue
 
-            // 商户名与说明：剔除噪声、类型标签、时间、分组日期
-            val infoTexts = texts.filter { t ->
+            // 商户名与说明：剔除噪声、类型标签、时间、分组日期、原价/优惠/实付标签
+            val infoNodes = inWin.filter { n ->
+                val t = n.text
                 val compact = t.replace(" ", "")
                 compact !in NOISE_EXACT &&
                     !isDateOrTimeOnly(compact) &&
                     !isPureGroupHeader(compact) &&
                     !compact.startsWith("本月") &&
                     !compact.startsWith("合计") &&
+                    !isAmountLabelLine(t) &&
                     compact != amtText.replace(" ", "")
             }
 
-            val mainMerchant = infoTexts.firstOrNull { t ->
-                val k = t.trim()
-                k !in TYPE_TAGS && !k.contains("支付方式") && !k.startsWith("单号") && !k.startsWith("交易时间")
-            }?.trim() ?: texts.firstOrNull { it !in NOISE_EXACT && !isDateOrTimeOnly(it.replace(" ", "")) }?.trim() ?: "微信/支付宝账单"
+            val mainMerchant = extractMultiLineMerchant(infoNodes)
+                ?: texts.firstOrNull { it !in NOISE_EXACT && !isDateOrTimeOnly(it.replace(" ", "")) && !isAmountLabelLine(it) }?.trim()
+                ?: "微信/支付宝账单"
 
             // 副说明（商品说明或类型标签）
-            val extras = infoTexts.filter { it != mainMerchant && it != mainMerchant.trim() }.take(2).joinToString(" · ")
+            val extras = infoNodes.map { it.text }.filter { it != mainMerchant && !mainMerchant.contains(it) }.take(2).joinToString(" · ")
             val noteParts = listOfNotNull(extras.takeIf { it.isNotBlank() }, if (isClosed) "交易关闭" else null, if (isRefund) "退款" else null)
             val pseudoNo = buildPseudoOrderNo(channel, amountCents, occurredAt, mainMerchant)
 
@@ -180,6 +222,71 @@ object ScreenBillParser {
         return results
     }
 
+    internal fun isAmountLabelLine(text: String): Boolean {
+        val t = text.trim()
+        return PAID_LABEL_WORDS.any { t.startsWith(it) || t == it } ||
+            INTERFERENCE_LABEL_WORDS.any { t.startsWith(it) || t == it }
+    }
+
+    internal fun isRowLabeled(anchor: ScreenTextNode, allNodes: List<ScreenTextNode>, keywords: List<String>): Boolean {
+        val inline = anchor.text.trim()
+        if (keywords.any { inline.contains(it) }) return true
+        val tol = maxOf(20, (anchor.bottom - anchor.top) / 2 + 12)
+        return allNodes.any { other ->
+            other !== anchor &&
+                kotlin.math.abs(other.centerY - anchor.centerY) <= tol &&
+                other.right <= anchor.right + 10 &&
+                keywords.any { other.text.contains(it) }
+        }
+    }
+
+    internal fun filterInterferenceAmountNodes(
+        amountNodes: List<ScreenTextNode>,
+        allNodes: List<ScreenTextNode>
+    ): List<ScreenTextNode> {
+        if (amountNodes.isEmpty()) return emptyList()
+        val nonInterference = amountNodes.filter { n ->
+            val isPaid = isRowLabeled(n, allNodes, PAID_LABEL_WORDS)
+            val isInterf = isRowLabeled(n, allNodes, INTERFERENCE_LABEL_WORDS)
+            isPaid || !isInterf
+        }
+        val paidOnly = nonInterference.filter { isRowLabeled(it, allNodes, PAID_LABEL_WORDS) }
+        // 若同屏出现明确标为「实付/实扣」的金额，则仅保留实付锚点（防止原价/未标记小计干扰）
+        return if (paidOnly.isNotEmpty() && nonInterference.size != amountNodes.size) paidOnly else nonInterference
+    }
+
+    /** 合并双行/多行折行商户名（行间距小、非元数据标签/类型标签/时间） */
+    private fun extractMultiLineMerchant(infoNodes: List<ScreenTextNode>): String? {
+        val candidates = infoNodes.filter { n ->
+            val k = n.text.trim()
+            k.isNotEmpty() &&
+                k !in TYPE_TAGS &&
+                METADATA_PREFIXES.none { k.startsWith(it) } &&
+                !AMOUNT_NODE_RE.matches(k.replace(" ", ""))
+        }
+        if (candidates.isEmpty()) return null
+        val first = candidates.first()
+        val parts = mutableListOf(first.text.trim())
+        var prev = first
+        for (i in 1 until candidates.size) {
+            val cur = candidates[i]
+            val gap = cur.top - prev.bottom
+            val lineH = (prev.bottom - prev.top).coerceAtLeast(18)
+            val sameLeftCol = kotlin.math.abs(cur.left - first.left) <= 80
+            // 仅合并紧邻的最多 3 行折行商户名，避免把商品说明或下一段信息误并入
+            if (parts.size < 3 && gap in -4..(lineH * 1.2).toInt().coerceAtLeast(24) && sameLeftCol &&
+                (parts.sumOf { it.length } + cur.text.trim().length) <= 48 &&
+                !cur.text.contains("支付") && !cur.text.contains("退款")
+            ) {
+                parts.add(cur.text.trim())
+                prev = cur
+            } else {
+                break
+            }
+        }
+        return parts.joinToString("")
+    }
+
     private fun isPureGroupHeader(compact: String): Boolean {
         return Regex("^\\d{4}年\\d{1,2}月\\d{1,2}日$").matches(compact) ||
             Regex("^\\d{1,2}月\\d{1,2}日$").matches(compact) ||
@@ -194,20 +301,20 @@ object ScreenBillParser {
 
     private fun isDateOrTimeOnly(compact: String): Boolean {
         return Regex("^(今天|昨天|前天)?\\d{1,2}:\\d{2}(:\\d{2})?$").matches(compact) ||
-            Regex("^\\d{4}年\\d{1,2}月\\d{1,2}日?(\\d{1,2}:\\d{2})?$").matches(compact) ||
-            Regex("^\\d{1,2}月\\d{1,2}日?(\\d{1,2}:\\d{2})?$").matches(compact) ||
-            Regex("^\\d{1,2}-\\d{1,2}(\\s*\\d{1,2}:\\d{2})?$").matches(compact) ||
+            Regex("^\\d{4}[年\\-/]\\d{1,2}[月\\-/]\\d{1,2}日?(\\d{1,2}:\\d{2}(:\\d{2})?)?$").matches(compact) ||
+            Regex("^\\d{1,2}月\\d{1,2}日?(\\d{1,2}:\\d{2}(:\\d{2})?)?$").matches(compact) ||
+            Regex("^\\d{1,2}[\\-/]\\d{1,2}(\\s*\\d{1,2}:\\d{2}(:\\d{2})?)?$").matches(compact) ||
             Regex("^(今天|昨天|前天)$").matches(compact)
     }
 
     /** 找该金额上方最近的一个日期分组标题（微信列表典型布局：日期标题 + 下面多条 HH:mm） */
     private fun findNearestGroupDate(allNodes: List<ScreenTextNode>, anchorTop: Int): String? {
-        val candidates = allNodes.filter { it.top < anchorTop && it.text.length <= 22 && isDateOrTimeOnly(it.text.replace(" ", "")) }
+        val candidates = allNodes.filter { it.top < anchorTop && it.text.length <= 28 && isDateOrTimeOnly(it.text.replace(" ", "")) }
             .sortedByDescending { it.top }
         for (n in candidates) {
             val c = n.text.replace(" ", "")
-            // 仅接受含日期信息的分组头（含 年/月/- 或 今天/昨天）
-            if (c.contains("年") || c.contains("月") || c.contains("-") || c.contains("今天") || c.contains("昨天")) {
+            // 仅接受含日期信息的分组头（含 年/月/-/// 或 今天/昨天）
+            if (c.contains("年") || c.contains("月") || c.contains("-") || c.contains("/") || c.contains("今天") || c.contains("昨天")) {
                 // 若自身就是带 HH:mm 的单条时间（如「12-26 14:20」），取它的日期部分即可
                 return c
             }
@@ -218,12 +325,36 @@ object ScreenBillParser {
     private fun resolveTime(texts: List<String>, ownDateText: String?, headerDate: String?, refMs: Long): Long {
         val refDate = Instant.ofEpochMilli(refMs).atZone(ZONE).toLocalDate()
         val joined = texts.joinToString(" ")
-        // 1) 完整日期时间 yyyy年M月d日 HH:mm 或 yyyy-MM-dd HH:mm
-        Regex("(\\d{4})[年\\-](\\d{1,2})[月\\-](\\d{1,2})日?\\s*(\\d{1,2}):(\\d{2})").find(joined)?.let { m ->
-            val (y, mo, d, h, mi) = m.destructured
-            return LocalDate.of(y.toInt(), mo.toInt(), d.toInt()).atTime(h.toInt(), mi.toInt()).atZone(ZONE).toInstant().toEpochMilli()
+        // 1) 完整日期时间 yyyy年M月d日 HH:mm[:ss] / yyyy-MM-dd HH:mm[:ss] / yyyy/M/d HH:mm[:ss]（容忍 OCR 在年月日两侧插空格）
+        Regex("(\\d{4})\\s*[年\\-/]\\s*(\\d{1,2})\\s*[月\\-/]\\s*(\\d{1,2})\\s*日?\\s*(\\d{1,2})\\s*:\\s*(\\d{2})(?:\\s*:\\s*(\\d{2}))?").find(joined)?.let { m ->
+            val y = m.groupValues[1].toIntOrNull()
+            val mo = m.groupValues[2].toIntOrNull()
+            val d = m.groupValues[3].toIntOrNull()
+            val h = m.groupValues[4].toIntOrNull()
+            val mi = m.groupValues[5].toIntOrNull()
+            val sec = m.groupValues.getOrNull(6)?.takeIf { it.isNotEmpty() }?.toIntOrNull() ?: 0
+            if (y != null && mo != null && d != null && h != null && mi != null) {
+                runCatching {
+                    LocalDate.of(y, mo, d).atTime(h, mi, sec.coerceIn(0, 59)).atZone(ZONE).toInstant().toEpochMilli()
+                }.getOrNull()?.let { return it }
+            }
         }
-        // 2) 文本自带 HH:mm
+        // 2) 中文月日 + HH:mm[:ss]（如「12月26日 14:30」）
+        Regex("(\\d{1,2})\\s*月\\s*(\\d{1,2})\\s*日\\s*(\\d{1,2})\\s*:\\s*(\\d{2})(?:\\s*:\\s*(\\d{2}))?").find(joined)?.let { m ->
+            val mo = m.groupValues[1].toIntOrNull()
+            val d = m.groupValues[2].toIntOrNull()
+            val h = m.groupValues[3].toIntOrNull()
+            val mi = m.groupValues[4].toIntOrNull()
+            val sec = m.groupValues.getOrNull(5)?.takeIf { it.isNotEmpty() }?.toIntOrNull() ?: 0
+            if (mo != null && d != null && h != null && mi != null) {
+                runCatching {
+                    var dt = LocalDate.of(refDate.year, mo, d)
+                    if (ChronoUnit.DAYS.between(refDate, dt) > 2) dt = dt.minusYears(1)
+                    dt.atTime(h, mi, sec.coerceIn(0, 59)).atZone(ZONE).toInstant().toEpochMilli()
+                }.getOrNull()?.let { return it }
+            }
+        }
+        // 3) 文本自带 HH:mm
         val hmMatch = Regex("(?<![0-9:])(\\d{1,2}):(\\d{2})(?![0-9:])").find(joined)
         val hour = hmMatch?.groupValues?.get(1)?.toIntOrNull()
         val min = hmMatch?.groupValues?.get(2)?.toIntOrNull()
@@ -232,17 +363,23 @@ object ScreenBillParser {
         val compact = rawDateSource.replace(" ", "")
         var baseDate: LocalDate? = null
 
-        Regex("(\\d{4})年(\\d{1,2})月(\\d{1,2})日").find(compact)?.let { m ->
-            baseDate = LocalDate.of(m.groupValues[1].toInt(), m.groupValues[2].toInt(), m.groupValues[3].toInt())
+        Regex("(\\d{4})[年\\-/](\\d{1,2})[月\\-/](\\d{1,2})日?").find(compact)?.let { m ->
+            baseDate = runCatching {
+                LocalDate.of(m.groupValues[1].toInt(), m.groupValues[2].toInt(), m.groupValues[3].toInt())
+            }.getOrNull()
         } ?: Regex("(\\d{1,2})月(\\d{1,2})日").find(compact)?.let { m ->
-            var d = LocalDate.of(refDate.year, m.groupValues[1].toInt(), m.groupValues[2].toInt())
-            // 跨年修正：若推出来的日期比参考日还晚 2 天以上，说明属于上一年
-            if (ChronoUnit.DAYS.between(refDate, d) > 2) d = d.minusYears(1)
-            baseDate = d
-        } ?: Regex("^(\\d{1,2})-(\\d{1,2})").find(compact)?.let { m ->
-            var d = LocalDate.of(refDate.year, m.groupValues[1].toInt(), m.groupValues[2].toInt())
-            if (ChronoUnit.DAYS.between(refDate, d) > 2) d = d.minusYears(1)
-            baseDate = d
+            baseDate = runCatching {
+                var d = LocalDate.of(refDate.year, m.groupValues[1].toInt(), m.groupValues[2].toInt())
+                // 跨年修正：若推出来的日期比参考日还晚 2 天以上，说明属于上一年
+                if (ChronoUnit.DAYS.between(refDate, d) > 2) d = d.minusYears(1)
+                d
+            }.getOrNull()
+        } ?: Regex("^(\\d{1,2})[\\-/](\\d{1,2})").find(compact)?.let { m ->
+            baseDate = runCatching {
+                var d = LocalDate.of(refDate.year, m.groupValues[1].toInt(), m.groupValues[2].toInt())
+                if (ChronoUnit.DAYS.between(refDate, d) > 2) d = d.minusYears(1)
+                d
+            }.getOrNull()
         } ?: run {
             when {
                 compact.contains("前天") -> baseDate = refDate.minusDays(2)

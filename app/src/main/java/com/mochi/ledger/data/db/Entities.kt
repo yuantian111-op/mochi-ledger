@@ -20,10 +20,11 @@ data class CategoryEntity(
 @Entity(
     tableName = "transactions",
     indices = [
-        Index(value = ["occurred_at"]),
-        Index(value = ["order_no"], unique = true),
-        Index(value = ["category_id"]),
-        Index(value = ["refund_of_tx_id"])
+        Index(name = "index_transactions_occurred_at", value = ["occurred_at"]),
+        Index(name = "index_transactions_order_no", value = ["order_no"], unique = true),
+        Index(name = "index_transactions_category_id", value = ["category_id"]),
+        Index(name = "index_transactions_status", value = ["status"]),
+        Index(name = "index_transactions_refund_of_tx_id", value = ["refund_of_tx_id"])
     ]
 )
 data class TransactionEntity(
@@ -52,10 +53,12 @@ data class TransactionEntity(
 @Entity(
     tableName = "raw_events",
     indices = [
-        Index(value = ["raw_hash", "captured_at"]),
-        Index(value = ["notif_key", "captured_at"]),
-        Index(value = ["linked_tx_id"]),
-        Index(value = ["decision"])
+        Index(name = "index_raw_events_raw_hash_captured_at", value = ["raw_hash", "captured_at"]),
+        Index(name = "index_raw_events_notif_key_captured_at", value = ["notif_key", "captured_at"]),
+        Index(name = "index_raw_events_raw_hash", value = ["raw_hash"]),
+        Index(name = "index_raw_events_notif_key", value = ["notif_key"]),
+        Index(name = "index_raw_events_linked_tx_id", value = ["linked_tx_id"]),
+        Index(name = "index_raw_events_decision", value = ["decision"])
     ]
 )
 data class RawEventEntity(
@@ -86,7 +89,7 @@ data class CategoryRuleEntity(
 
 @Entity(
     tableName = "budgets",
-    indices = [Index(value = ["category_id"], unique = true)]
+    indices = [Index(name = "index_budgets_category_id", value = ["category_id"], unique = true)]
 )
 data class BudgetEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
@@ -101,7 +104,10 @@ data class BudgetEntity(
 
 @Entity(
     tableName = "tombstones",
-    indices = [Index(value = ["order_no"], unique = true)]
+    indices = [
+        Index(name = "index_tombstones_order_no", value = ["order_no"], unique = true),
+        Index(name = "index_tombstones_content_hash", value = ["content_hash"])
+    ]
 )
 data class TombstoneEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,

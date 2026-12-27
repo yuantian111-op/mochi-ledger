@@ -38,7 +38,8 @@ object PaymentPageParser {
         "支付成功", "付款成功", "已支付", "支付完成", "交易成功", "完成", "查看账单详情", "账单详情",
         "微信支付", "支付宝", "商家", "收款方", "付款方", "支付方式", "付款方式", "交易单号", "商户单号",
         "收款成功", "收款到账", "已收钱", "已存入零钱", "微信收款", "二维码收款到账", "当前状态", "零钱", "余额",
-        "银行卡", "花呗", "信用卡", "继续付款", "再付一笔", "返回商家", "知道了", "好的", "查看零钱明细", "查看账单"
+        "银行卡", "花呗", "信用卡", "继续付款", "再付一笔", "返回商家", "知道了", "好的", "查看零钱明细", "查看账单",
+        "零钱通", "余额宝", "微信零钱", "零钱余额", "账户余额", "零钱通支付"
     )
     private val MERCHANT_LABELS = listOf("商家", "收款方", "商户全称", "收款商户", "付款给", "商户名称")
 
@@ -59,24 +60,37 @@ object PaymentPageParser {
         val hasCollect = COLLECT_WORDS.any { joined.contains(it) }
 
         if (hasPaySuccess || hasCollect) {
-            val amountNodes = nodes.filter { AMOUNT_TOKEN_RE.matches(it.text.trim().replace(" ", "")) }
-            // 支付结果页通常只有一个主金额；若一屏出现 >=2 个独立金额节点(且非只有 1 个)判定为账单列表/其他页，交给列表逻辑
+            val rawAmountNodes = nodes.filter { AMOUNT_TOKEN_RE.matches(it.text.trim().replace(" ", "")) }
+            val filteredAmountNodes = ScreenBillParser.filterInterferenceAmountNodes(rawAmountNodes, nodes)
+            val inlinePaidNodes = nodes.filter { n ->
+                val t = n.text.trim()
+                (t.contains("实付") || t.contains("实扣") || t.contains("实际支付")) && AnchoredAmountExtractor.extract(t) != null
+            }
+            val effectiveAmountNodes = when {
+                filteredAmountNodes.size == 1 -> filteredAmountNodes
+                inlinePaidNodes.size == 1 -> inlinePaidNodes
+                else -> rawAmountNodes
+            }
+            // 支付结果页通常只有一个主金额（或原价/优惠并存时经锚定筛选出唯一的实付金额）
             val hasAnchor = PAY_PAGE_ANCHORS.any { joined.contains(it) }
-            if (amountNodes.size == 1 && hasAnchor) {
-                val anchorNode = amountNodes[0]
-                val amtCents = AMOUNT_ANY_RE.find(anchorNode.text.replace(" ", ""))?.let { MoneyUtils.parseToCents(it.groupValues[1]) } ?: 0L
+            if (effectiveAmountNodes.size == 1 && hasAnchor) {
+                val anchorNode = effectiveAmountNodes[0]
+                val amtCents = AnchoredAmountExtractor.extract(joined)
+                    ?: AMOUNT_ANY_RE.find(anchorNode.text.replace(" ", ""))?.let { MoneyUtils.parseAbsToCents(it.groupValues[1]) }
+                    ?: 0L
                 if (amtCents > 0L) {
-                    // 找商户：优先「商家/收款方」锚点同一行或下方最近文本；否则取结果页非噪声文本里最像称号的一段
+                    // 找商户：优先「商家/收款方」锚点同一行或下方最近文本；否则取结果页非噪声文本里最像称号的一段（支持双行折行商户）
                     val merchant = extractResultMerchant(nodes, anchorNode, joined, channel)
                     val kind = if (hasCollect && !hasPaySuccess) ParsedKind.INCOME else ParsedKind.EXPENSE
-                    val pseudo = ScreenBillParser.buildPseudoOrderNo(channel, amtCents, refTimeMs, merchant)
+                    val occurredAt = extractOccurredTimeOrFallback(joined, refTimeMs)
+                    val pseudo = ScreenBillParser.buildPseudoOrderNo(channel, amtCents, occurredAt, merchant)
                     val payMethod = extractPayMethod(joined)
                     val item = ScreenBillItem(
                         merchant = merchant.take(50),
                         amountCents = amtCents,
                         kind = kind,
                         skip = false,
-                        occurredAt = refTimeMs,
+                        occurredAt = occurredAt,
                         note = listOfNotNull(payMethod?.let { "支付方式:$it" }, if (kind == ParsedKind.INCOME) "收款到账" else "支付成功页自动记账").joinToString("；"),
                         rawSummary = ("$joined").take(160),
                         pseudoOrderNo = pseudo,
@@ -92,6 +106,24 @@ object PaymentPageParser {
         if (items.size >= 2) return PageAutoResult.BillListItems(items)
 
         return PageAutoResult.None
+    }
+
+    private fun extractOccurredTimeOrFallback(joined: String, refTimeMs: Long): Long {
+        val zone = java.time.ZoneId.of("Asia/Shanghai")
+        Regex("(\\d{4})\\s*[年\\-/]\\s*(\\d{1,2})\\s*[月\\-/]\\s*(\\d{1,2})\\s*日?\\s*(\\d{1,2})\\s*:\\s*(\\d{2})(?:\\s*:\\s*(\\d{2}))?").find(joined)?.let { m ->
+            val y = m.groupValues[1].toIntOrNull()
+            val mo = m.groupValues[2].toIntOrNull()
+            val d = m.groupValues[3].toIntOrNull()
+            val h = m.groupValues[4].toIntOrNull()
+            val mi = m.groupValues[5].toIntOrNull()
+            val sec = m.groupValues.getOrNull(6)?.takeIf { it.isNotEmpty() }?.toIntOrNull() ?: 0
+            if (y != null && mo != null && d != null && h != null && mi != null) {
+                runCatching {
+                    java.time.LocalDate.of(y, mo, d).atTime(h, mi, sec.coerceIn(0, 59)).atZone(zone).toInstant().toEpochMilli()
+                }.getOrNull()?.let { return it }
+            }
+        }
+        return refTimeMs
     }
 
     private fun extractPayMethod(joined: String): String? {
@@ -127,15 +159,32 @@ object PaymentPageParser {
                 t !in RESULT_PAGE_NOISE &&
                 // OCR 可能把标签和值合成一行，例如「支付方式零钱」，不能拿它当商户。
                 !t.startsWith("支付方式") && !t.startsWith("付款方式") &&
+                !t.startsWith("交易时间") && !t.startsWith("支付时间") &&
+                !ScreenBillParser.isAmountLabelLine(t) &&
                 !t.contains("成功") &&
                 !t.contains("到账") &&
                 !AMOUNT_TOKEN_RE.matches(t.replace(" ", "")) &&
-                !Regex("^[0-9:\\-年月日 ]+$").matches(t) &&
+                !Regex("^[0-9:\\-年月日/ ]+$").matches(t) &&
                 !PAY_SUCCESS_WORDS.any { t.contains(it) } &&
                 !COLLECT_WORDS.any { t.contains(it) && !t.contains("咖啡") && !t.contains("店") }
         }
         val amtCenterY = (amountNode.top + amountNode.bottom) / 2
-        return candNodes.sortedBy { Math.abs(((it.top + it.bottom) / 2) - amtCenterY) }.firstOrNull()?.text?.trim()
-            ?: if (channel == "ALIPAY") "支付宝" else "微信支付"
+        val primary = candNodes.sortedWith(
+            compareBy<ScreenTextNode> {
+                if (((it.top + it.bottom) / 2) < amtCenterY) 0 else 1
+            }.thenBy { Math.abs(((it.top + it.bottom) / 2) - amtCenterY) }
+        ).firstOrNull()
+            ?: return if (channel == "ALIPAY") "支付宝" else "微信支付"
+        // 若主商户节点上方紧邻一行折行文本（如公司全称+分店名），合并为完整商户名
+        val prevLine = candNodes.filter { it !== primary && it.bottom <= primary.top + 8 }
+            .sortedByDescending { it.bottom }
+            .firstOrNull { prev ->
+                val gap = primary.top - prev.bottom
+                val h = (primary.bottom - primary.top).coerceAtLeast(18)
+                gap in -4..(h * 1.1).toInt().coerceAtLeast(24) &&
+                    prev.text.length + primary.text.length <= 42 &&
+                    Math.abs(prev.left - primary.left) <= 120
+            }
+        return if (prevLine != null) "${prevLine.text.trim()}${primary.text.trim()}" else primary.text.trim()
     }
 }

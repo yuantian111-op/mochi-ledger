@@ -12,7 +12,7 @@ object ManualOps {
     }
 
     fun restoreIncluded(tx: TxModel, defaultCategoryId: Long, nowMs: Long): TxModel {
-        val newType = if (tx.refundOfTxId != null || tx.isPendingRefund) TxType.INCOME else TxType.EXPENSE
+        val newType = if (tx.refundOfTxId != null || tx.isPendingRefund || tx.isSalary) TxType.INCOME else TxType.EXPENSE
         return tx.copy(
             type = newType,
             categoryId = tx.categoryId ?: defaultCategoryId,
@@ -58,15 +58,26 @@ object ManualOps {
         }
 
         val newChannel = when {
+            keep.userEdited && keep.channel != Channel.MANUAL -> keep.channel
             keep.channel == Channel.MANUAL -> absorb.channel
             keep.channel == Channel.BANK && (absorb.channel == Channel.WECHAT || absorb.channel == Channel.ALIPAY) -> absorb.channel
             else -> keep.channel
         }
 
+        val updatedMerchant = if (
+            !keep.userEdited &&
+            DedupEngine.isGenericMerchant(keep.merchant) &&
+            !DedupEngine.isGenericMerchant(absorb.merchant)
+        ) {
+            absorb.merchant
+        } else {
+            keep.merchant
+        }
+
         val updated = keep.copy(
             orderNo = orderNoForKeep,
-            merchant = if (DedupEngine.isGenericMerchant(keep.merchant) && !DedupEngine.isGenericMerchant(absorb.merchant)) absorb.merchant else keep.merchant,
-            payMethod = keep.payMethod ?: absorb.payMethod,
+            merchant = updatedMerchant,
+            payMethod = if (keep.payMethod.isNullOrBlank()) absorb.payMethod else keep.payMethod,
             channel = newChannel,
             userEdited = true,
             manualLocked = true,

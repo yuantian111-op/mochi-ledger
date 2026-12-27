@@ -1,5 +1,7 @@
 package com.mochi.ledger
 
+import com.mochi.ledger.capture.NotificationContentExtractor
+import com.mochi.ledger.capture.RawNotificationPayload
 import com.mochi.ledger.domain.model.*
 import com.mochi.ledger.parser.PaymentNotification
 import org.junit.jupiter.api.Assertions.*
@@ -28,10 +30,11 @@ class NotificationReliabilityTest {
     @Test fun `N03 扣款预告失败和营销不计支出`() {
         for (s in listOf("将于明天扣款¥12.00", "支付失败 ¥18.00", "满100元立减20元", "退款申请已提交 ¥30.00", "待支付 ¥13.00")) assertNull(input(s), s)
     }
-    @Test fun `N04 只能补查24小时内且不能是明显未来的通知`() {
-        assertTrue(PaymentNotification.recent(now - 86_400_000L, now))
-        assertFalse(PaymentNotification.recent(now - 86_400_001L, now))
-        assertFalse(PaymentNotification.recent(now + 60000, now))
+    @Test fun `N04 支持7天补查窗口及轻微时钟超前并拒绝超窗异常时间`() {
+        assertTrue(PaymentNotification.recent(now - PaymentNotification.MAX_PAST_MS, now))
+        assertFalse(PaymentNotification.recent(now - PaymentNotification.MAX_PAST_MS - 1L, now))
+        assertTrue(PaymentNotification.recent(now + 60_000L, now))
+        assertFalse(PaymentNotification.recent(now + 60_001L, now))
     }
     @Test fun `N05 连续100笔不同交易逐条重推仍只记100笔`() {
         val sim = TestHarness.SimulatedLedger()
@@ -82,5 +85,30 @@ class NotificationReliabilityTest {
         assertEquals(TestHarness.Action.MERGE, sim.ingest(other).action)
         assertEquals("肯德基", sim.txs.single().merchant)
         assertEquals(TxStatus.CONFIRMED, sim.txs.single().status)
+    }
+    @Test fun `N11 折叠摘要在无同组子通知或实时兜底时保留文本行避免漏记`() {
+        val summary = RawNotificationPayload(
+            key = "wx-summary",
+            packageName = PKG_WECHAT,
+            postTime = now,
+            isGroupSummary = true,
+            title = "微信支付",
+            text = "2条支付消息",
+            textLines = listOf("支付成功 ¥12.00 商户：瑞幸咖啡", "支付成功 ¥8.00 商户：蜜雪冰城")
+        )
+        val rescued = NotificationContentExtractor.extract(summary, hasSiblingNonSummary = false)
+        assertFalse(rescued.groupSummarySkipped)
+        assertEquals(2, rescued.items.size)
+        val sim = TestHarness.SimulatedLedger()
+        rescued.items.forEach { item ->
+            val inp = input(item.body, item.title, PKG_WECHAT, item.key, now)!!
+            sim.ingest(inp)
+        }
+        assertEquals(2, sim.txs.size)
+        assertEquals(2000L, sim.txs.sumOf { it.amountCents })
+
+        val skipped = NotificationContentExtractor.extract(summary, hasSiblingNonSummary = true)
+        assertTrue(skipped.groupSummarySkipped)
+        assertTrue(skipped.items.isEmpty())
     }
 }

@@ -2,6 +2,9 @@ package com.mochi.ledger.data.repo
 
 import android.content.Context
 import androidx.room.withTransaction
+import com.mochi.ledger.CrashLogger
+import com.mochi.ledger.capture.DiagnosticEngine
+import com.mochi.ledger.capture.ListenerKeepAliveService
 import com.mochi.ledger.data.backup.*
 import com.mochi.ledger.data.csv.CsvExportUtils
 import com.mochi.ledger.data.db.*
@@ -61,7 +64,7 @@ class LedgerRepository(
     private val onTxCreatedForNotify: ((TxModel) -> Unit)? = null,
     private val onBudgetAlertForNotify: ((AlertToSend) -> Unit)? = null
 ) {
-    private val mutex = Mutex()
+    private val ingestMutex = Mutex()
     private val txDao = db.transactionDao()
     private val rawDao = db.rawEventDao()
     private val catDao = db.categoryDao()
@@ -69,21 +72,20 @@ class LedgerRepository(
     private val budgetDao = db.budgetDao()
     private val tombDao = db.tombstoneDao()
 
-    // 记账幂等批次锁内临时集合键（仅单次 CSV 导入期间使用）
-    private val threadBatchMatched = ThreadLocal<MutableSet<Long>>()
-
-    suspend fun ensureSeedData(): Unit = db.withTransaction {
-        if (catDao.count() > 0) return@withTransaction
-        val json = context.assets.open("system_categories.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
-        val seed = DefaultDataLoader.load(json)
-        val wordsByName = DefaultDataLoader.wordGroups(json).toMap()
-        val rulesToInsert = mutableListOf<CategoryRuleEntity>()
-        for (cat in seed.categories) {
-            val newId = catDao.insertOne(cat)
-            val words = wordsByName[cat.name] ?: emptyList()
-            rulesToInsert.addAll(DefaultDataLoader.buildRulesForCategory(newId, words))
+    suspend fun ensureSeedData(): Unit = ingestMutex.withLock {
+        db.withTransaction {
+            if (catDao.count() > 0) return@withTransaction
+            val json = context.assets.open("system_categories.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val seed = DefaultDataLoader.load(json)
+            val wordsByName = DefaultDataLoader.wordGroups(json).toMap()
+            val rulesToInsert = mutableListOf<CategoryRuleEntity>()
+            for (cat in seed.categories) {
+                val newId = catDao.insertOne(cat)
+                val words = wordsByName[cat.name] ?: emptyList()
+                rulesToInsert.addAll(DefaultDataLoader.buildRulesForCategory(newId, words))
+            }
+            if (rulesToInsert.isNotEmpty()) ruleDao.insertAllReplace(rulesToInsert)
         }
-        if (rulesToInsert.isNotEmpty()) ruleDao.insertAllReplace(rulesToInsert)
     }
 
     fun observeTransactionsInWindow(startMs: Long, endMsExclusive: Long): Flow<List<TxModel>> =
@@ -125,7 +127,7 @@ class LedgerRepository(
     // ---------------- 核心串行写入入口 ----------------
 
     suspend fun ingest(input: IngestInput, batchSilent: Boolean = false): IngestResult {
-        val outcome = mutex.withLock {
+        val outcome = ingestMutex.withLock {
             db.withTransaction { ingestInTx(input, null) }
         }
         if (!batchSilent) {
@@ -174,7 +176,7 @@ class LedgerRepository(
         // 候选预查窗口：[t - 8天, t + 15分钟]，覆盖所有合并与 7 天退款关联窗口
         val candEntities = txDao.getCandidatesSync(t - 8L * 86_400_000L, t + 900_000L)
         val candIds = candEntities.map { it.id }
-        val srcRows = if (candIds.isNotEmpty()) rawDao.getSourceTypesForTxIds(candIds) else emptyList()
+        val srcRows = if (candIds.isNotEmpty()) candIds.chunked(500).flatMap { rawDao.getSourceTypesForTxIds(it) } else emptyList()
         val srcGroup: Map<Long, Set<SourceType>> = srcRows.groupBy({ it.linkedTxId }, { SourceType.fromName(it.sourceType) })
             .mapValues { (_, v) -> v.filterNotNull().toSet() }
         val candidates = candEntities.map { e -> e.toDomain(srcGroup[e.id] ?: emptySet()) }
@@ -217,6 +219,13 @@ class LedgerRepository(
                 val newId = txDao.insert(savedModel.toEntity())
                 val full = savedModel.copy(id = newId)
                 rawDao.updateDecision(rawId, "NEW", newId)
+                if (full.type != TxType.EXCLUDED && !full.isSalary && !full.isRefundOffset &&
+                    full.confidence == TxConfidence.HIGH && full.status == TxStatus.CONFIRMED
+                ) {
+                    ClassifyEngine.classify(
+                        full.merchant, full.type, full.occurredAt, cats, rules, rawContext = input.rawContent
+                    ).matchedRuleId?.let { ruleDao.incrementHit(it) }
+                }
                 IngestResult("NEW", rawId, newId, "NEW", full)
             }
             is DedupResult.Merge -> {
@@ -230,6 +239,13 @@ class LedgerRepository(
                 )
                 txDao.update(finalModel.toEntity())
                 rawDao.updateDecision(rawId, "MERGE", r.targetId)
+                if (current?.status == "PENDING" && finalModel.status == TxStatus.CONFIRMED &&
+                    finalModel.type != TxType.EXCLUDED && !finalModel.isRefundOffset
+                ) {
+                    ClassifyEngine.classify(
+                        finalModel.merchant, finalModel.type, finalModel.occurredAt, cats, rules, rawContext = input.rawContent
+                    ).matchedRuleId?.let { ruleDao.incrementHit(it) }
+                }
                 IngestResult("MERGE", rawId, r.targetId, "MERGE:${r.filledFields.joinToString(",")}", finalModel)
             }
         }
@@ -243,7 +259,7 @@ class LedgerRepository(
         } catch (e: CsvFormatException) {
             throw e
         }
-        return mutex.withLock {
+        return ingestMutex.withLock {
             try {
                 db.withTransaction {
                     val stats = runCsvImportInTx(parsed)
@@ -260,7 +276,7 @@ class LedgerRepository(
 
     suspend fun confirmImportCsv(bytes: ByteArray): CsvPreview {
         val parsed = CsvBillParser.parse(bytes)
-        val stats = mutex.withLock {
+        val stats = ingestMutex.withLock {
             db.withTransaction { runCsvImportInTx(parsed) }
         }
         userPrefs.setLastCsvImportAt(System.currentTimeMillis())
@@ -293,7 +309,7 @@ class LedgerRepository(
                     "IGNORE" -> {
                         if (r.reason == "TOMBSTONE") tombSkip++ else dupCount++
                     }
-                    "UNPARSED" -> newCount++
+                    "UNPARSED" -> filtered++
                 }
             }
         }
@@ -303,7 +319,7 @@ class LedgerRepository(
     // ---------------- 手动编辑与纠错 ----------------
 
     suspend fun updateCategoryAndLearn(txId: Long, categoryId: Long) {
-        mutex.withLock {
+        ingestMutex.withLock {
             db.withTransaction {
                 val cur = txDao.getByIdSync(txId) ?: return@withTransaction
                 txDao.update(
@@ -335,19 +351,30 @@ class LedgerRepository(
         txId: Long, amountCents: Long?, merchant: String?, categoryId: Long?,
         occurredAt: Long?, payMethod: String?, note: String?, type: TxType?
     ) {
-        mutex.withLock {
+        ingestMutex.withLock {
             db.withTransaction {
                 val cur = txDao.getByIdSync(txId) ?: return@withTransaction
+                val nextType = type?.name ?: cur.type
+                val resolvedCategoryId = when {
+                    nextType == TxType.EXCLUDED.name -> null
+                    categoryId != null -> categoryId
+                    type != null && type.name != cur.type -> {
+                        val cats = catDao.getAllSync().filter { it.enabled && it.type == nextType }
+                        val curMatches = cur.categoryId?.let { cid -> cats.any { it.id == cid } } ?: false
+                        if (curMatches) cur.categoryId else cats.firstOrNull { it.name == "其他支出" || it.name == "其他收入" }?.id ?: cats.firstOrNull()?.id
+                    }
+                    else -> cur.categoryId
+                }
                 txDao.update(
                     cur.copy(
                         amountCents = amountCents ?: cur.amountCents,
                         merchant = merchant ?: cur.merchant,
-                        categoryId = categoryId ?: cur.categoryId,
+                        categoryId = resolvedCategoryId,
                         occurredAt = occurredAt ?: cur.occurredAt,
                         payMethod = payMethod ?: cur.payMethod,
                         note = note ?: cur.note,
-                        type = type?.name ?: cur.type,
-                        isPendingRefund = if (type == TxType.INCOME && cur.isPendingRefund && type != null) cur.isPendingRefund else cur.isPendingRefund,
+                        type = nextType,
+                        isPendingRefund = cur.isPendingRefund,
                         userEdited = true,
                         status = "CONFIRMED",
                         confidence = "HIGH",
@@ -360,24 +387,32 @@ class LedgerRepository(
     }
 
     suspend fun markExcluded(txId: Long) {
-        mutex.withLock {
-            val cur = txDao.getByIdSync(txId) ?: return
-            txDao.update(ManualOps.markExcluded(cur.toDomain(), System.currentTimeMillis()).toEntity())
+        ingestMutex.withLock {
+            db.withTransaction {
+                val cur = txDao.getByIdSync(txId) ?: return@withTransaction
+                txDao.update(ManualOps.markExcluded(cur.toDomain(), System.currentTimeMillis()).toEntity())
+            }
         }
         checkBudgetAlerts()
     }
 
     suspend fun restoreIncluded(txId: Long) {
-        mutex.withLock {
-            val cur = txDao.getByIdSync(txId) ?: return
-            val defaultCat = catDao.getAllSync().firstOrNull { it.type == "EXPENSE" && it.name == "其他支出" }?.id ?: 1L
-            txDao.update(ManualOps.restoreIncluded(cur.toDomain(), defaultCat, System.currentTimeMillis()).toEntity())
+        ingestMutex.withLock {
+            db.withTransaction {
+                val cur = txDao.getByIdSync(txId) ?: return@withTransaction
+                val targetType = if (cur.refundOfTxId != null || cur.isPendingRefund) "INCOME" else "EXPENSE"
+                val enabledCats = catDao.getAllSync().filter { it.enabled && it.type == targetType }
+                val defaultCat = enabledCats.firstOrNull {
+                    it.name == if (targetType == "INCOME") "其他收入" else "其他支出"
+                }?.id ?: enabledCats.firstOrNull()?.id ?: 1L
+                txDao.update(ManualOps.restoreIncluded(cur.toDomain(), defaultCat, System.currentTimeMillis()).toEntity())
+            }
         }
         checkBudgetAlerts()
     }
 
     suspend fun deleteTransaction(txId: Long) {
-        mutex.withLock {
+        ingestMutex.withLock {
             db.withTransaction {
                 val cur = txDao.getByIdSync(txId) ?: return@withTransaction
                 val now = System.currentTimeMillis()
@@ -385,7 +420,7 @@ class LedgerRepository(
                     tombDao.insert(ManualOps.tombstoneFor(cur.orderNo, "DELETED", null, now).toEntity())
                 }
                 // 把关联到这笔支出的退款转为待确认退款，避免悬空
-                val linkedRefunds = txDao.getCandidatesSync(Long.MIN_VALUE / 2, Long.MAX_VALUE / 2).filter { it.refundOfTxId == txId }
+                val linkedRefunds = txDao.getRefundsByParentSync(txId)
                 for (ref in linkedRefunds) {
                     txDao.update(ref.copy(refundOfTxId = null, isPendingRefund = true, status = "PENDING", updatedAt = now))
                 }
@@ -397,10 +432,19 @@ class LedgerRepository(
     }
 
     suspend fun ignoreUnparsed(rawEventId: Long) {
-        mutex.withLock {
+        ingestMutex.withLock {
             db.withTransaction {
                 val cur = rawDao.getByIdSync(rawEventId) ?: return@withTransaction
-                tombDao.insert(ManualOps.tombstoneFor(null, "USER_IGNORED", null, System.currentTimeMillis()).toEntity())
+                tombDao.insert(
+                    TombstoneEntity(
+                        id = 0L,
+                        orderNo = null,
+                        contentHash = cur.rawHash.takeIf { it.isNotBlank() },
+                        reason = "USER_IGNORED",
+                        targetTxId = null,
+                        createdAt = System.currentTimeMillis()
+                    )
+                )
                 rawDao.updateDecision(rawEventId, "IGNORE", null)
             }
         }
@@ -408,7 +452,7 @@ class LedgerRepository(
 
     suspend fun manualResolveUnparsed(rawEventId: Long, amountCents: Long, merchant: String, type: TxType, categoryId: Long) {
         require(amountCents > 0L)
-        mutex.withLock {
+        ingestMutex.withLock {
             db.withTransaction {
                 val raw = rawDao.getByIdSync(rawEventId) ?: return@withTransaction
                 val now = System.currentTimeMillis()
@@ -431,7 +475,7 @@ class LedgerRepository(
     }
 
     suspend fun linkRefundToExpense(refundTxId: Long, parentExpenseId: Long) {
-        mutex.withLock {
+        ingestMutex.withLock {
             db.withTransaction {
                 val refund = txDao.getByIdSync(refundTxId) ?: return@withTransaction
                 val parent = txDao.getByIdSync(parentExpenseId) ?: return@withTransaction
@@ -449,7 +493,7 @@ class LedgerRepository(
 
     suspend fun mergeTransactions(keepId: Long, absorbId: Long) {
         require(keepId != absorbId)
-        mutex.withLock {
+        ingestMutex.withLock {
             db.withTransaction {
                 val keep = txDao.getByIdSync(keepId) ?: return@withTransaction
                 val absorb = txDao.getByIdSync(absorbId) ?: return@withTransaction
@@ -457,7 +501,7 @@ class LedgerRepository(
                 // 关联原始事件改挂到 keep
                 rawDao.reassignLinkedTx(absorbId, keepId)
                 // 指向 absorb 的退款重定向到 keep
-                val linkedRefunds = txDao.getCandidatesSync(Long.MIN_VALUE / 2, Long.MAX_VALUE / 2).filter { it.refundOfTxId == absorbId }
+                val linkedRefunds = txDao.getRefundsByParentSync(absorbId)
                 for (ref in linkedRefunds) {
                     txDao.update(ref.copy(refundOfTxId = keepId, updatedAt = System.currentTimeMillis()))
                 }
@@ -473,7 +517,7 @@ class LedgerRepository(
 
     suspend fun splitMergedTransaction(txId: Long): Int {
         var createdCount = 0
-        mutex.withLock {
+        ingestMutex.withLock {
             db.withTransaction {
                 val cur = txDao.getByIdSync(txId) ?: return@withTransaction
                 val raws = rawDao.getByTxIdSync(txId)
@@ -491,7 +535,9 @@ class LedgerRepository(
 
                 val curDomain = cur.toDomain()
                 val mainGroup = groups["NOTIF"] ?: groups.values.first()
-                txDao.update(cur.copy(manualLocked = true, userEdited = true, updatedAt = now))
+                val mainSources = mainGroup.mapNotNull { SourceType.fromName(it.sourceType) }.toSet()
+                    .joinToString(",") { it.name }
+                txDao.update(cur.copy(mergedSources = mainSources, manualLocked = true, userEdited = true, updatedAt = now))
                 // 只把非主组的 raw_events 移出去建新单
                 for ((key, groupRaws) in groups) {
                     if (groupRaws.map { it.id }.toSet() == mainGroup.map { it.id }.toSet()) continue
@@ -499,7 +545,7 @@ class LedgerRepository(
                     val newTx = TxModel(
                         amountCents = curDomain.amountCents, type = curDomain.type, categoryId = curDomain.categoryId,
                         merchant = curDomain.merchant, channel = curDomain.channel,
-                        payMethod = if (key == "BANK") cur.payMethod else cur.payMethod,
+                        payMethod = cur.payMethod,
                         occurredAt = groupRaws.minOfOrNull { it.postTime ?: it.capturedAt } ?: cur.occurredAt,
                         orderNo = orderNoForNew, userEdited = true, manualLocked = true,
                         createdAt = now, updatedAt = now,
@@ -513,7 +559,7 @@ class LedgerRepository(
                 if (cur.orderNo != null) {
                     val csvGroup = groups["CSV"]
                     if (csvGroup != null && mainGroup.none { it.sourceType.startsWith("CSV_") }) {
-                        txDao.update(cur.copy(orderNo = null, manualLocked = true, userEdited = true, updatedAt = now))
+                        txDao.update(cur.copy(orderNo = null, mergedSources = mainSources, manualLocked = true, userEdited = true, updatedAt = now))
                     }
                 }
             }
@@ -525,7 +571,7 @@ class LedgerRepository(
     suspend fun addManualTx(amountCents: Long, type: TxType, merchant: String, categoryId: Long?, occurredAt: Long, note: String = ""): Long {
         require(amountCents > 0L)
         val now = System.currentTimeMillis()
-        val id = mutex.withLock {
+        val id = ingestMutex.withLock {
             db.withTransaction {
                 txDao.insert(
                     TxModel(
@@ -540,20 +586,30 @@ class LedgerRepository(
         return id
     }
 
-    suspend fun removeTombstone(id: Long) { tombDao.deleteById(id) }
+    suspend fun removeTombstone(id: Long) {
+        ingestMutex.withLock {
+            db.withTransaction { tombDao.deleteById(id) }
+        }
+    }
 
     // ---------------- 分类规则与预算管理 ----------------
 
     suspend fun saveRule(rule: CategoryRuleModel) {
-        mutex.withLock {
-            if (rule.id == 0L) ruleDao.insert(rule.toEntity().copy(id = 0L)) else ruleDao.update(rule.toEntity())
+        ingestMutex.withLock {
+            db.withTransaction {
+                if (rule.id == 0L) ruleDao.insert(rule.toEntity().copy(id = 0L)) else ruleDao.update(rule.toEntity())
+            }
         }
     }
 
-    suspend fun deleteRule(id: Long) { ruleDao.deleteById(id) }
+    suspend fun deleteRule(id: Long) {
+        ingestMutex.withLock {
+            db.withTransaction { ruleDao.deleteById(id) }
+        }
+    }
 
     suspend fun resetSystemRules() {
-        mutex.withLock {
+        ingestMutex.withLock {
             db.withTransaction {
                 ruleDao.deleteSystemRules()
                 val json = context.assets.open("system_categories.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
@@ -571,43 +627,51 @@ class LedgerRepository(
     }
 
     suspend fun upsertBudget(scope: String, categoryId: Long?, amountCents: Long, alert80: Boolean? = null, alert100: Boolean? = null) {
-        mutex.withLock {
-            val existing = if (scope == "TOTAL") budgetDao.getTotalSync() else categoryId?.let { budgetDao.getByCategorySync(it) }
-            if (existing != null) {
-                budgetDao.upsert(
-                    existing.copy(
-                        amountCents = amountCents,
-                        alert80Enabled = alert80 ?: existing.alert80Enabled,
-                        alert100Enabled = alert100 ?: existing.alert100Enabled
+        ingestMutex.withLock {
+            db.withTransaction {
+                val existing = if (scope == "TOTAL") budgetDao.getTotalSync() else categoryId?.let { budgetDao.getByCategorySync(it) }
+                if (existing != null) {
+                    budgetDao.upsert(
+                        existing.copy(
+                            amountCents = amountCents,
+                            alert80Enabled = alert80 ?: existing.alert80Enabled,
+                            alert100Enabled = alert100 ?: existing.alert100Enabled
+                        )
                     )
-                )
-            } else {
-                budgetDao.upsert(
-                    BudgetEntity(
-                        id = 0L, scope = scope, categoryId = if (scope == "TOTAL") null else categoryId,
-                        amountCents = amountCents, alert80Enabled = alert80 ?: true, alert100Enabled = alert100 ?: true
+                } else {
+                    budgetDao.upsert(
+                        BudgetEntity(
+                            id = 0L, scope = scope, categoryId = if (scope == "TOTAL") null else categoryId,
+                            amountCents = amountCents, alert80Enabled = alert80 ?: true, alert100Enabled = alert100 ?: true
+                        )
                     )
-                )
+                }
             }
         }
         checkBudgetAlerts()
     }
 
     suspend fun updateBudgetAlertFlags(budgetId: Long, alert80: Boolean, alert100: Boolean) {
-        mutex.withLock {
-            val all = budgetDao.getAllSync()
-            val target = all.firstOrNull { it.id == budgetId } ?: return
-            budgetDao.upsert(target.copy(alert80Enabled = alert80, alert100Enabled = alert100))
+        ingestMutex.withLock {
+            db.withTransaction {
+                val all = budgetDao.getAllSync()
+                val target = all.firstOrNull { it.id == budgetId } ?: return@withTransaction
+                budgetDao.upsert(target.copy(alert80Enabled = alert80, alert100Enabled = alert100))
+            }
         }
         checkBudgetAlerts()
     }
 
-    suspend fun deleteBudget(id: Long) { budgetDao.deleteById(id) }
+    suspend fun deleteBudget(id: Long) {
+        ingestMutex.withLock {
+            db.withTransaction { budgetDao.deleteById(id) }
+        }
+    }
 
     // ---------------- 预算提醒 ----------------
 
     suspend fun checkBudgetAlerts() {
-        val toSend = mutex.withLock {
+        val toSend = ingestMutex.withLock {
             val settings = userPrefs.getSnapshot()
             val window = CycleCalculator.windowFor(settings.paydayEnabled, settings.paydayDay, System.currentTimeMillis())
             val alerts = mutableListOf<AlertToSend>()
@@ -642,7 +706,7 @@ class LedgerRepository(
     // ---------------- 备份、恢复与导出 ----------------
 
     suspend fun buildEncryptedBackup(password: CharArray): ByteArray {
-        val snapshot = mutex.withLock {
+        val snapshot = ingestMutex.withLock {
             db.withTransaction {
                 LedgerSnapshot(
                     categories = catDao.getAllSync().map { it.toDomain() },
@@ -664,8 +728,15 @@ class LedgerRepository(
         return BackupSnapshotCodec.decode(text)
     }
 
+    suspend fun restoreBackup(bytes: ByteArray, password: CharArray): LedgerSnapshot {
+        val snapshot = previewDecryptBackup(bytes, password)
+        applyRestoreBackup(snapshot)
+        return snapshot
+    }
+
     suspend fun applyRestoreBackup(snapshot: LedgerSnapshot) {
-        mutex.withLock {
+        BackupSnapshotCodec.validateSnapshot(snapshot)
+        ingestMutex.withLock {
             db.withTransaction {
                 // 按外键安全顺序清表
                 tombDao.clearAll()
@@ -683,9 +754,23 @@ class LedgerRepository(
                 tombDao.insertAllReplace(snapshot.tombstones.map { it.toEntity() })
             }
         }
-        userPrefs.applyBackupSettingsMap(snapshot.settings)
-        // 银行短信开关若从备份恢复为开启，需要通知上层同步组件启用状态（由 UI 层检查处理）
-        checkBudgetAlerts()
+        runCatching {
+            userPrefs.applyBackupSettingsMap(snapshot.settings)
+        }.onFailure { e ->
+            CrashLogger.logBackgroundException(context, "LedgerRepository.restoreSettings", e)
+        }
+        (snapshot.settings["keep_alive_foreground_enabled"] as? Boolean)?.let { enabled ->
+            runCatching {
+                ListenerKeepAliveService.setEnabledPref(context, enabled)
+            }.onFailure { e ->
+                CrashLogger.logBackgroundException(context, "LedgerRepository.restoreKeepAlivePref", e)
+            }
+        }
+        runCatching {
+            checkBudgetAlerts()
+        }.onFailure { e ->
+            CrashLogger.logBackgroundException(context, "LedgerRepository.restoreBudgetAlerts", e)
+        }
     }
 
     suspend fun buildExportCsv(): String {
@@ -705,6 +790,42 @@ class LedgerRepository(
     suspend fun getRawEventsForTxOnce(txId: Long): List<RawEventModel> = rawDao.getByTxIdSync(txId).map { it.toDomain() }
 
     suspend fun getGoldenCandidates(limit: Int = 200): List<RawEventModel> =
-        rawDao.getAllSync().takeLast(limit).reversed().map { it.toDomain() }
+        rawDao.getLatestSync(limit.coerceAtLeast(1)).map { it.toDomain() }
+
+    suspend fun pruneOldIgnoredRawEvents(retentionDays: Int = DEFAULT_RAW_RETENTION_DAYS): Int {
+        val cutoffMs = computeRetentionCutoffMs(System.currentTimeMillis(), retentionDays)
+        val deleted = ingestMutex.withLock {
+            rawDao.deletePrunableIgnoredBefore(cutoffMs)
+        }
+        DiagnosticEngine.recordPruneResult(deleted)
+        if (deleted > 0) {
+            DiagnosticEngine.log(
+                context,
+                "STORAGE",
+                "已清理 $deleted 条超过 ${retentionDays.coerceAtLeast(1)} 天的未关联 IGNORE 原始记录"
+            )
+        }
+        return deleted
+    }
+
+    suspend fun getStorageStats(retentionDays: Int = DEFAULT_RAW_RETENTION_DAYS): Pair<Int, Int> {
+        val cutoffMs = computeRetentionCutoffMs(System.currentTimeMillis(), retentionDays)
+        val total = rawDao.countAll()
+        val prunable = rawDao.countPrunableIgnoredBefore(cutoffMs)
+        return total to prunable
+    }
+
+    companion object {
+        const val DEFAULT_RAW_RETENTION_DAYS = 90
+        private const val DAY_MS = 86_400_000L
+
+        fun computeRetentionCutoffMs(
+            nowMs: Long,
+            retentionDays: Int = DEFAULT_RAW_RETENTION_DAYS
+        ): Long {
+            val safeDays = retentionDays.coerceAtLeast(1).toLong()
+            return (nowMs - safeDays * DAY_MS).coerceAtLeast(0L)
+        }
+    }
 
 }

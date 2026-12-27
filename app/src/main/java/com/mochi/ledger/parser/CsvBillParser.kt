@@ -39,10 +39,16 @@ object CsvBillParser {
     private val FMT_FULL = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
     private val FMT_NO_SEC = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
 
-    /** 编码自动识别：UTF-8 BOM -> 严格 UTF-8 -> 回退 GB18030 */
+    /** 编码自动识别：UTF-8 BOM / UTF-16 BOM -> 严格 UTF-8 -> 回退 GB18030 */
     fun decodeCsvBytes(bytes: ByteArray): Pair<String, String> {
         if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
             return "UTF-8(BOM)" to String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
+            return "UTF-16LE" to String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+            return "UTF-16BE" to String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
         }
         try {
             val decoder = Charsets.UTF_8.newDecoder()
@@ -50,11 +56,11 @@ object CsvBillParser {
                 .onUnmappableCharacter(CodingErrorAction.REPORT)
             val cb = decoder.decode(ByteBuffer.wrap(bytes))
             var s = cb.toString()
-            if (s.startsWith("﻿")) s = s.substring(1)
+            if (s.startsWith("\uFEFF")) s = s.substring(1)
             return "UTF-8" to s
         } catch (_: CharacterCodingException) {
             val gb = Charset.forName("GB18030")
-            val s = String(bytes, gb).trimStart('﻿')
+            val s = String(bytes, gb).trimStart('\uFEFF')
             return "GB18030(GBK)" to s
         }
     }
@@ -118,9 +124,31 @@ object CsvBillParser {
         return rows
     }
 
+    private val FMT_SLASH_FULL = DateTimeFormatter.ofPattern("yyyy/M/d H:mm:ss")
+    private val FMT_SLASH_NO_SEC = DateTimeFormatter.ofPattern("yyyy/M/d H:mm")
+    private val FMT_FLEX_FULL = DateTimeFormatter.ofPattern("yyyy-M-d H:mm:ss")
+    private val FMT_FLEX_NO_SEC = DateTimeFormatter.ofPattern("yyyy-M-d H:mm")
+
+    private val CLOSED_STATE_KEYWORDS = listOf(
+        "交易关闭", "已撤销", "支付失败", "已全额退款", "全额退款", "等待付款", "待付款", "已关闭", "订单关闭"
+    )
+
+    private val PURE_INTERNAL_KEYWORDS = listOf(
+        "零钱通转入", "转入零钱通", "零钱通转出", "转出零钱通", "转出到零钱", "零钱通收益",
+        "余额宝转入", "转入余额宝", "余额宝-自动转入", "余额宝-单次转入", "余额宝转出", "转出余额宝", "转出至余额",
+        "余额宝收益", "收益发放",
+        "信用卡还款", "花呗还款", "白条还款", "信用卡自动还款",
+        "零钱提现", "余额提现", "提现到银行卡", "零钱充值", "余额充值", "充值零钱",
+        "转账到银行卡", "零钱转账给自己", "本人银行卡转入零钱"
+    )
+
     fun cleanCell(s: String?): String {
         if (s == null) return ""
-        var t = s.trim()
+        var t = s
+            .replace("\uFEFF", "")
+            .replace("\u00A0", " ")
+            .replace("\u3000", " ")
+            .trim()
         while (t.startsWith("`") || t.startsWith("'") || t.startsWith("\t")) {
             t = t.removePrefix("`").removePrefix("'").trimStart('\t').trim()
         }
@@ -129,6 +157,34 @@ object CsvBillParser {
             t = t.drop(1).trim()
         }
         return t
+    }
+
+    private fun isClosedState(state: String): Boolean = CLOSED_STATE_KEYWORDS.any { state.contains(it) }
+
+    /**
+     * 与通知解析口径对齐：仅纯转入/转出/收益/提现/还信用卡/充值零钱判为内部中性交易；
+     * 使用零钱通/余额宝付款的真实商户消费仍为 EXPENSE。
+     */
+    private fun isPureInternalRow(tType: String, party: String, goods: String, dir: String): Boolean {
+        if (dir.contains("中性交易") || dir.contains("不计收支") || dir == "/") return true
+        val combined = "$tType $goods"
+        if (PURE_INTERNAL_KEYWORDS.any { combined.contains(it) }) return true
+        if (tType.contains("提现") && (dir != "支出" || party.contains("零钱") || party.contains("余额"))) return true
+        if ((tType.contains("零钱通") || tType.contains("余额宝") || party == "余额宝" || party == "零钱通") &&
+            (combined.contains("转入") || combined.contains("转出") || combined.contains("收益"))
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun parseCsvAmount(raw: String?): Pair<Long?, Boolean> {
+        val cleaned = cleanCell(raw)
+        if (cleaned.isEmpty() || cleaned == "-") return null to false
+        val isNeg = cleaned.startsWith("-") || cleaned.startsWith("\u2212") ||
+            Regex("^\\s*(?:[¥￥]|RMB|CNY|人民币)?\\s*[-\\u2212]", RegexOption.IGNORE_CASE).containsMatchIn(cleaned)
+        val cents = MoneyUtils.parseAbsToCents(cleaned)
+        return cents to isNeg
     }
 
     private fun normHeader(s: String): String = cleanCell(s).replace("（", "(").replace("）", ")")
@@ -146,9 +202,9 @@ object CsvBillParser {
     }
 
     private fun parseTime(raw: String): Long? {
-        val t = cleanCell(raw)
+        val t = cleanCell(raw).replace(Regex("\\s+"), " ")
         if (t.isEmpty() || t == "-") return null
-        for (fmt in listOf(FMT_FULL, FMT_NO_SEC)) {
+        for (fmt in listOf(FMT_FULL, FMT_NO_SEC, FMT_FLEX_FULL, FMT_FLEX_NO_SEC, FMT_SLASH_FULL, FMT_SLASH_NO_SEC)) {
             try {
                 return LocalDateTime.parse(t, fmt).atZone(ZONE).toInstant().toEpochMilli()
             } catch (_: Exception) { }
@@ -202,7 +258,7 @@ object CsvBillParser {
                 val first = cleanCell(r.getOrNull(0))
                 if (first.startsWith("------")) break
                 val timeMs = if (cTime >= 0) parseTime(r.getOrNull(cTime).orEmpty()) else null
-                val amt = if (cAmt >= 0) MoneyUtils.parseToCents(r.getOrNull(cAmt)) else null
+                val (amt, isNegAmt) = if (cAmt >= 0) parseCsvAmount(r.getOrNull(cAmt)) else (null to false)
                 if (timeMs == null || amt == null) { malformed++; continue }
 
                 val tType = cleanCell(r.getOrNull(cType))
@@ -214,16 +270,19 @@ object CsvBillParser {
                 val remark = cleanCell(r.getOrNull(cRemark))
                 val orderNo = cleanCell(r.getOrNull(cOrder)).let { if (it.isEmpty() || it == "-") null else it }
 
-                val closed = state.contains("交易关闭") || state.contains("已撤销") || state.contains("支付失败")
-                val isRefund = tType.contains("退款") || ((dir == "收入") && (goods.contains("退款") || remark.contains("退款")))
-                val isInternal = dir.contains("中性交易") || dir.contains("不计收支") ||
-                    tType.contains("零钱通") || tType.contains("提现") && dir != "支出" && party.contains("零钱")
+                val closed = isClosedState(state)
+                val isRefund = !(dir == "支出" && closed) && (
+                    tType.contains("退款") ||
+                        state.contains("退款成功") ||
+                        (dir == "收入" && (goods.contains("退款") || remark.contains("退款") || state.contains("退款")))
+                    )
+                val isInternal = !isRefund && isPureInternalRow(tType, party, goods, dir)
 
                 val (kind, internalFlag) = when {
                     isRefund -> ParsedKind.REFUND to false
-                    dir == "支出" -> ParsedKind.EXPENSE to false
-                    dir == "收入" -> ParsedKind.INCOME to false
                     isInternal -> null to true
+                    dir == "支出" || isNegAmt -> ParsedKind.EXPENSE to false
+                    dir == "收入" -> ParsedKind.INCOME to false
                     else -> ParsedKind.EXPENSE to false
                 }
 
@@ -264,7 +323,7 @@ object CsvBillParser {
                 val createTimeMs = if (cCreateTime >= 0) parseTime(r.getOrNull(cCreateTime).orEmpty()) else null
                 val timeMs = payTimeMs ?: createTimeMs
                 val modMs = if (cModTime >= 0) parseTime(r.getOrNull(cModTime).orEmpty()) else null
-                val amt = if (cAmt >= 0) MoneyUtils.parseToCents(r.getOrNull(cAmt)) else null
+                val (amt, isNegAmt) = if (cAmt >= 0) parseCsvAmount(r.getOrNull(cAmt)) else (null to false)
                 if (timeMs == null || amt == null) { malformed++; continue }
 
                 val orderNo = cleanCell(r.getOrNull(cOrder)).let { if (it.isEmpty() || it == "-") null else it }
@@ -273,17 +332,26 @@ object CsvBillParser {
                 val goods = cleanCell(r.getOrNull(cGoods))
                 val dir = cleanCell(r.getOrNull(cDir))
                 val state = cleanCell(r.getOrNull(cState))
-                val closed = state.contains("交易关闭")
-                val refundInRow = if (cRefund >= 0) (MoneyUtils.parseToCents(r.getOrNull(cRefund)) ?: 0L) else 0L
+                val payMethod = findCol(headers, listOf("收/付款方式", "付款方式", "支付方式")).takeIf { it >= 0 }
+                    ?.let { cleanCell(r.getOrNull(it)).ifBlank { null } }
+                val closed = isClosedState(state)
+                val refundInRow = if (cRefund >= 0) (parseCsvAmount(r.getOrNull(cRefund)).first ?: 0L) else 0L
 
-                val isRefundRow = (dir == "收入" && (state.contains("退款") || tType.contains("退款") || goods.contains("退款"))) && refundInRow == 0L
-                val isInternal = dir.isEmpty() || dir == "-" || dir.contains("不计收支") || state.contains("退款") && dir != "支出" && dir != "收入"
+                val isRefundRow = refundInRow == 0L && !(dir == "支出" && closed) && (
+                    tType.contains("退款") ||
+                        state.contains("退款成功") ||
+                        (dir == "收入" && (state.contains("退款") || goods.contains("退款")))
+                    )
+                val isInternal = !isRefundRow && (
+                    dir.isEmpty() || dir == "-" || isPureInternalRow(tType, party, goods, dir) ||
+                        (state.contains("退款") && dir != "支出" && dir != "收入")
+                    )
 
                 val (kind, internalFlag) = when {
                     isRefundRow -> ParsedKind.REFUND to false
-                    dir == "支出" -> ParsedKind.EXPENSE to false
-                    dir == "收入" -> ParsedKind.INCOME to false
                     isInternal -> null to true
+                    dir == "支出" || isNegAmt -> ParsedKind.EXPENSE to false
+                    dir == "收入" -> ParsedKind.INCOME to false
                     else -> null to true
                 }
 
@@ -297,6 +365,7 @@ object CsvBillParser {
                         isInternal = internalFlag || closed,
                         amountCents = amt,
                         merchant = party.ifBlank { goods.ifBlank { "支付宝交易" } },
+                        payMethod = payMethod,
                         note = if (goods.isNotBlank() && goods != party) goods else "",
                         refundCentsInRow = refundInRow,
                         refundTimeMs = refundTime,

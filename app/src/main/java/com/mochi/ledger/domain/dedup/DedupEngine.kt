@@ -71,7 +71,7 @@ object DedupEngine {
     private const val L1_WINDOW_MS = 3_000L
     private const val RT_MERGE_WINDOW_MS = 180_000L
     private const val CSV_MERGE_WINDOW_MS = 600_000L
-    private const val REFUND_LOOKBACK_MS = 7L * 24 * 3600 * 1000
+    private const val REFUND_LOOKBACK_MS = 30L * 24 * 3600 * 1000L
 
     private val GENERIC_MERCHANTS = setOf(
         "微信支付", "支付宝", "财付通", "商户", "消费", "扣款", "银联", "快捷支付", "银行", "微信交易", "支付宝交易", "银行卡交易"
@@ -83,13 +83,11 @@ object DedupEngine {
             return DedupResult.Ignore("TOMBSTONE", ctx.tombstoneTargetTxId)
         }
 
-        // 2. L1 瞬时/同 Key 防抖（仅实时通知与短信；CSV 明细按单号幂等，不拦同店同额真实两笔）
-        if (!input.sourceType.isCsv && input.sourceType != SourceType.MANUAL) {
+        // 2. L1 同 Key 重放防抖（仅实时通知与短信；CSV 明细按单号幂等，不拦同店同额真实两笔）
+        val isRealtimeOrScreen = !input.sourceType.isCsv && input.sourceType != SourceType.MANUAL
+        if (isRealtimeOrScreen) {
             if (input.notifKey != null && ctx.sameKeyContentHashes24h.contains(input.rawHash)) {
                 return DedupResult.Ignore("DUPLICATE_NOTIF_KEY_24H", ctx.duplicateLinkedTxId)
-            }
-            if (ctx.duplicateContentHashesInWindow > 0) {
-                return DedupResult.Ignore("DUPLICATE_3S_WINDOW", ctx.duplicateLinkedTxId)
             }
         }
 
@@ -116,6 +114,22 @@ object DedupEngine {
             val existing = ctx.existingByOrderNo[orderNo]
             if (existing != null) {
                 return DedupResult.Ignore("DUPLICATE_ORDER_NO", existing.id)
+            }
+        }
+
+        // 4.5 L1 瞬时 3s 窗口防抖：若携带有明确且不同的 orderNo，或同渠道内无 3s 内的近时记录（如连刷两笔地铁/售货机但投递时间贴近），不误吞
+        if (isRealtimeOrScreen && ctx.duplicateContentHashesInWindow > 0) {
+            val hasDistinctOrderNo = orderNo != null && !ctx.existingByOrderNo.containsKey(orderNo)
+            val defaultCh = input.sourceType.mainChannel()
+            val hasRecentSameSourceTx = ctx.candidates.isEmpty() || ctx.candidates.any { c ->
+                c.type != TxType.EXCLUDED &&
+                    (c.channel == defaultCh || c.mergedSourceTypes.contains(input.sourceType)) &&
+                    c.amountCents == parsed.amountCents &&
+                    abs(c.occurredAt - parsed.occurredAt) <= L1_WINDOW_MS &&
+                    (orderNo == null || c.orderNo == null || c.orderNo == orderNo)
+            }
+            if (!hasDistinctOrderNo && hasRecentSameSourceTx) {
+                return DedupResult.Ignore("DUPLICATE_3S_WINDOW", ctx.duplicateLinkedTxId)
             }
         }
 
@@ -223,6 +237,23 @@ object DedupEngine {
 
     private fun IngestInput.noteSuffix(): String = rawContent.take(300)
 
+    private fun deriveParentOrderCandidates(explicitParentOrderNo: String?, refundOrderNo: String?): List<String> {
+        val out = linkedSetOf<String>()
+        cleanOrderNo(explicitParentOrderNo)?.let { out.add(it) }
+        val rNo = cleanOrderNo(refundOrderNo) ?: return out.toList()
+        for (suffix in listOf(":REFUND", "_REFUND", "-REFUND")) {
+            if (rNo.endsWith(suffix, ignoreCase = true) && rNo.length > suffix.length) {
+                out.add(rNo.dropLast(suffix.length))
+            }
+        }
+        for (prefix in listOf("REFUND_", "REFUND-", "REFUND:", "RF_")) {
+            if (rNo.startsWith(prefix, ignoreCase = true) && rNo.length > prefix.length) {
+                out.add(rNo.drop(prefix.length))
+            }
+        }
+        return out.toList()
+    }
+
     private fun buildRefundTx(
         input: IngestInput,
         ctx: DedupContext,
@@ -232,22 +263,41 @@ object DedupEngine {
         defaultChannel: Channel
     ): TxModel {
         val amount = parsed.amountCents
-        // 第一优先：明确指定原单单号（CSV 行内退款），不受 7 天限制
-        val explicitParent = input.explicitRefundParentOrderNo?.let { parentNo ->
-            ctx.candidates.firstOrNull { it.orderNo == parentNo && it.type == TxType.EXPENSE }
+        // 第一优先：明确指定原单单号或退款单号关联前缀/后缀推导出的原单单号（不受 30 天时间窗限制）
+        val parentOrderCandidates = deriveParentOrderCandidates(input.explicitRefundParentOrderNo, orderNo)
+        val explicitParent = parentOrderCandidates.firstNotNullOfOrNull { parentNo ->
+            (ctx.existingByOrderNo[parentNo]?.takeIf { it.type == TxType.EXPENSE })
+                ?: ctx.candidates.firstOrNull { it.orderNo == parentNo && it.type == TxType.EXPENSE }
         }
         val parent = if (explicitParent != null) {
             val refunded = ctx.refundTotalsByParent[explicitParent.id] ?: 0L
             if (explicitParent.amountCents - refunded >= amount) explicitParent else null
+        } else if (input.explicitRefundParentOrderNo != null) {
+            null
         } else {
+            val refundMerchantIsGeneric = isGenericMerchant(merchant)
             ctx.candidates.filter { c ->
+                val remaining = c.amountCents - (ctx.refundTotalsByParent[c.id] ?: 0L)
                 c.type == TxType.EXPENSE &&
+                    remaining >= amount &&
                     c.occurredAt in (parsed.occurredAt - REFUND_LOOKBACK_MS)..(parsed.occurredAt + 86_400_000L) &&
-                    ((c.amountCents - (ctx.refundTotalsByParent[c.id] ?: 0L)) >= amount) &&
-                    merchantCompatible(c.merchant, merchant)
+                    if (refundMerchantIsGeneric) {
+                        // 退款通知未带商户名时，仅限同渠道原支出，避免把微信退款误关联到支付宝支出
+                        c.channel == defaultChannel
+                    } else {
+                        !isGenericMerchant(c.merchant) && merchantCompatible(c.merchant, merchant)
+                    }
             }.sortedWith(
                 compareByDescending<TxModel> { it.channel == defaultChannel }
-                    .thenByDescending { merchantCore(it.merchant) == merchantCore(merchant) }
+                    .thenByDescending {
+                        !refundMerchantIsGeneric && !isGenericMerchant(it.merchant) &&
+                            merchantCore(it.merchant) == merchantCore(merchant)
+                    }
+                    .thenByDescending {
+                        val remaining = it.amountCents - (ctx.refundTotalsByParent[it.id] ?: 0L)
+                        remaining == amount
+                    }
+                    .thenByDescending { it.amountCents == amount }
                     .thenBy { abs(it.occurredAt - parsed.occurredAt) }
             ).firstOrNull()
         }
@@ -310,7 +360,10 @@ object DedupEngine {
                 !(newTx.isRefundOffset && c.refundOfTxId != newTx.refundOfTxId) &&
                 abs(c.occurredAt - newTx.occurredAt) <= (if (c.mergedSourceTypes.any { it.isCsv }) CSV_MERGE_WINDOW_MS else window) &&
                 isSourceComplementary(c, src) &&
-                merchantCompatible(c.merchant, newTx.merchant)
+                (merchantCompatible(c.merchant, newTx.merchant) ||
+                    (src.isCsv && c.userEdited && c.orderNo == null &&
+                        c.channel == src.mainChannel() &&
+                        abs(c.occurredAt - newTx.occurredAt) <= RT_MERGE_WINDOW_MS))
         }
         return list.sortedWith(
             compareByDescending<TxModel> { c ->
@@ -330,24 +383,27 @@ object DedupEngine {
                 hasPlatformChannel && !already.contains(SourceType.BANK_SMS)
             }
             SourceType.WECHAT_NOTIF, SourceType.ALIPAY_NOTIF -> {
+                val platformCh = src.mainChannel()
+                val otherPlatform = if (platformCh == Channel.WECHAT) Channel.ALIPAY else Channel.WECHAT
+                // 严禁微信与支付宝实时通知跨渠道互并
+                if (c.channel == otherPlatform || already.any { it.mainChannel() == otherPlatform }) return false
                 // 页面或银行先到，随后到来的同平台通知也只能认领一次。
-                val sameScreen = c.channel == src.mainChannel() && already.any { it.isScreen }
+                val sameScreen = c.channel == platformCh && already.any { it.isScreen }
                 !already.contains(src) && (sameScreen || (c.channel == Channel.BANK && already.contains(SourceType.BANK_SMS)))
             }
             SourceType.CSV_WECHAT, SourceType.CSV_ALIPAY -> {
                 val platformCh = src.mainChannel()
+                val otherPlatform = if (platformCh == Channel.WECHAT) Channel.ALIPAY else Channel.WECHAT
                 if (already.contains(src)) return false
+                // 严禁跨平台认领另一平台的交易（即使含有银行短信桥接）
+                if (c.channel == otherPlatform || already.any { it.mainChannel() == otherPlatform }) return false
                 val cHasPlatform = c.channel == platformCh || already.any { it.mainChannel() == platformCh }
-                val cIsBankOnly = c.mergedSourceTypes.isNotEmpty() && c.mergedSourceTypes.all { it == SourceType.BANK_SMS } ||
+                val cIsBankOnly = (c.mergedSourceTypes.isNotEmpty() && c.mergedSourceTypes.all { it == SourceType.BANK_SMS }) ||
                     (c.channel == Channel.BANK && c.mergedSourceTypes.isEmpty())
-                if (!cHasPlatform && !cIsBankOnly) return false
-                // 若候选主渠道属于另一平台且不含银行短信桥接，不能跨平台认领
-                if (c.channel == Channel.ALIPAY && platformCh == Channel.WECHAT && !already.contains(SourceType.BANK_SMS)) return false
-                if (c.channel == Channel.WECHAT && platformCh == Channel.ALIPAY && !already.contains(SourceType.BANK_SMS)) return false
-                true
+                cHasPlatform || cIsBankOnly
             }
             SourceType.SCREEN_WECHAT, SourceType.SCREEN_ALIPAY -> {
-                // 屏幕抓历史账单：只补到「同平台实时通知已记且无单号」的记录上，绝不与另一屏幕记录或银行短信互并
+                // 屏幕抓历史账单：只补到「同平台实时通知已记且无单号」的记录上，绝不与另一屏幕记录、另一平台或银行短信互并
                 val expectedNotif = if (src == SourceType.SCREEN_WECHAT) SourceType.WECHAT_NOTIF else SourceType.ALIPAY_NOTIF
                 c.channel == src.mainChannel() &&
                     already.contains(expectedNotif) &&
@@ -365,16 +421,17 @@ object DedupEngine {
         var payMethod = target.payMethod
         var orderNo = target.orderNo
 
-        // 主渠道升级：BANK 记录遇到平台 CSV / 平台通知合并时升级为平台主渠道，保留 payMethod
-        if ((target.channel == Channel.BANK || target.channel == Channel.MANUAL) &&
-            (incoming.channel == Channel.WECHAT || incoming.channel == Channel.ALIPAY)
-        ) {
-            channel = incoming.channel
-            filled.add("channel")
-        }
-
-        // 商户名补全：原名为泛称或空，且新名称更具体时更新（尊重 userEdited）
+        // 用户已手改时严格保护 channel / categoryId / type / merchant / note / amountCents，仅补齐缺失的 payMethod / orderNo / mergedSourceTypes
         if (!target.userEdited) {
+            // 主渠道升级：BANK 记录遇到平台 CSV / 平台通知合并时升级为平台主渠道，保留 payMethod
+            if ((target.channel == Channel.BANK || target.channel == Channel.MANUAL) &&
+                (incoming.channel == Channel.WECHAT || incoming.channel == Channel.ALIPAY)
+            ) {
+                channel = incoming.channel
+                filled.add("channel")
+            }
+
+            // 商户名补全：原名为泛称或空，且新名称更具体时更新
             val targetGeneric = isGenericMerchant(target.merchant)
             val incomingBetter = !isGenericMerchant(incoming.merchant)
             if ((targetGeneric || target.merchant.isBlank()) && incomingBetter && merchant != incoming.merchant) {

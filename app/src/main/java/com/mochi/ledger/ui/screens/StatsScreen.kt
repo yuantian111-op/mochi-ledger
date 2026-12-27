@@ -20,7 +20,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mochi.ledger.R
-import com.mochi.ledger.domain.cycle.CycleCalculator
+import com.mochi.ledger.domain.model.TxModel
 import com.mochi.ledger.domain.model.TxType
 import com.mochi.ledger.domain.stats.StatsEngine
 import com.mochi.ledger.parser.MoneyUtils
@@ -29,20 +29,61 @@ import com.mochi.ledger.ui.MainUiState
 import com.mochi.ledger.ui.components.MochiCard
 import com.mochi.ledger.ui.theme.*
 
+/**
+ * 计算 Top 商户净支出榜：
+ * - 严格排除 EXCLUDED、普通收入与待确认退款；
+ * - 将 isRefundOffset 退款冲抵从对应原单商户（若原单不在当前窗口则回落退款自身商户）的支出中扣减；
+ * - 单商户净支出钳位 >= 0L，过滤净支出为 0 的商户，按净支出降序取前 limit 名。
+ */
+internal fun computeTopMerchants(txs: List<TxModel>, limit: Int = 5): List<Triple<String, Long, Int>> {
+    if (limit <= 0) return emptyList()
+    val parentMerchantByTxId = HashMap<Long, String>(txs.size)
+    val grossByMerchant = LinkedHashMap<String, Long>()
+    val countByMerchant = HashMap<String, Int>()
+    val refundByMerchant = HashMap<String, Long>()
+
+    for (t in txs) {
+        if (t.type == TxType.EXPENSE) {
+            parentMerchantByTxId[t.id] = t.merchant
+            val amt = t.amountCents.coerceAtLeast(0L)
+            grossByMerchant[t.merchant] = (grossByMerchant[t.merchant] ?: 0L) + amt
+            countByMerchant[t.merchant] = (countByMerchant[t.merchant] ?: 0) + 1
+        }
+    }
+
+    for (t in txs) {
+        if (t.isRefundOffset) {
+            val targetMerchant = parentMerchantByTxId[t.refundOfTxId] ?: t.merchant
+            val amt = t.amountCents.coerceAtLeast(0L)
+            refundByMerchant[targetMerchant] = (refundByMerchant[targetMerchant] ?: 0L) + amt
+        }
+    }
+
+    return grossByMerchant.mapNotNull { (merchant, gross) ->
+        val net = (gross - (refundByMerchant[merchant] ?: 0L)).coerceAtLeast(0L)
+        if (net <= 0L) null else Triple(merchant, net, countByMerchant[merchant] ?: 0)
+    }.sortedByDescending { it.second }.take(limit)
+}
+
 @Composable
 fun StatsScreen(vm: AppViewModel, state: MainUiState, onDrillCategory: (Long) -> Unit) {
     val shares = remember(state.txs, state.categories) { StatsEngine.categoryShares(state.txs, state.categories) }
-    val topMerchants = remember(state.txs) {
-        state.txs.filter { it.type == TxType.EXPENSE }
-            .groupBy { it.merchant }
-            .map { (m, list) -> Triple(m, list.sumOf { it.amountCents }, list.size) }
-            .sortedByDescending { it.second }.take(5)
-    }
+    val topMerchants = remember(state.txs) { computeTopMerchants(state.txs, limit = 5) }
+    var expandAllShares by remember { mutableStateOf(false) }
 
     var last6 by remember { mutableStateOf<List<Pair<String, Long>>>(emptyList()) }
-    LaunchedEffect(state.selectedWindow.cycleKey, state.settings.paydayEnabled, state.settings.paydayDay, state.txs.size) {
-        val windows = CycleCalculator.last6Windows(state.selectedWindow, state.settings.paydayEnabled, state.settings.paydayDay)
-        last6 = windows.map { w -> w.paydayRangeLabel().take(5) to vm.getSummaryInWindow(w) }
+    LaunchedEffect(
+        state.selectedWindow.cycleKey,
+        state.settings.paydayEnabled,
+        state.settings.paydayDay,
+        state.txs.size,
+        state.summary.netExpenseCents
+    ) {
+        last6 = vm.getLast6WindowSummaries(
+            state.selectedWindow,
+            state.settings.paydayEnabled,
+            state.settings.paydayDay
+        )
     }
 
     LazyColumn(
@@ -52,8 +93,11 @@ fun StatsScreen(vm: AppViewModel, state: MainUiState, onDrillCategory: (Long) ->
         item {
             Text("统计", fontSize = 21.sp, fontWeight = FontWeight.ExtraBold, color = InkPrimary, modifier = Modifier.padding(bottom = 10.dp))
             MochiCard(radius = 14) {
-                Row(modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp, horizontal = 14.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp, horizontal = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Text("‹", fontSize = 22.sp, color = InkSecondary, modifier = Modifier.clickable { vm.shiftWindow(-1) }.padding(horizontal = 10.dp))
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(state.selectedWindow.displayLabel(state.settings.paydayEnabled), fontSize = 14.sp, fontWeight = FontWeight.Bold)
@@ -88,55 +132,77 @@ fun StatsScreen(vm: AppViewModel, state: MainUiState, onDrillCategory: (Long) ->
 
         item {
             MochiCard(modifier = Modifier.fillMaxWidth()) {
-                Row(modifier = Modifier.fillMaxWidth().padding(15.dp)) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.fillMaxWidth().padding(15.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text("分类占比", fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.height(12.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(modifier = Modifier.size(132.dp), contentAlignment = Alignment.Center) {
-                                Canvas(modifier = Modifier.size(132.dp)) {
-                                    val stroke = 17.dp.toPx()
-                                    val inset = stroke / 2
-                                    val arcSize = Size(size.width - stroke, size.height - stroke)
-                                    drawArc(color = Color(0xFFF2F3EF), startAngle = 0f, sweepAngle = 360f, useCenter = false,
-                                        topLeft = Offset(inset, inset), size = arcSize, style = Stroke(stroke))
-                                    var start = -90f
-                                    shares.forEach { cs ->
-                                        val sweep = (cs.shareRatio * 360f).coerceAtLeast(if (cs.shareRatio > 0f) 0.8f else 0f)
-                                        val c = runCatching { Color(android.graphics.Color.parseColor(cs.category.color)) }.getOrDefault(MintPrimary)
-                                        if (sweep > 0f) {
-                                            drawArc(color = c, startAngle = start, sweepAngle = sweep, useCenter = false,
-                                                topLeft = Offset(inset, inset), size = arcSize, style = Stroke(stroke))
-                                        }
-                                        start += sweep
+                        if (shares.size > 6) {
+                            Text(
+                                if (expandAllShares) "收起" else "展开全部 (${shares.size})",
+                                fontSize = 11.5.sp,
+                                color = MintDeep,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.clickable { expandAllShares = !expandAllShares }.padding(horizontal = 4.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(modifier = Modifier.size(132.dp), contentAlignment = Alignment.Center) {
+                            Canvas(modifier = Modifier.size(132.dp)) {
+                                val stroke = 17.dp.toPx()
+                                val inset = stroke / 2
+                                val arcSize = Size(size.width - stroke, size.height - stroke)
+                                drawArc(
+                                    color = Color(0xFFF2F3EF), startAngle = 0f, sweepAngle = 360f, useCenter = false,
+                                    topLeft = Offset(inset, inset), size = arcSize, style = Stroke(stroke)
+                                )
+                                var start = -90f
+                                shares.forEach { cs ->
+                                    val sweep = (cs.shareRatio * 360f).coerceAtLeast(if (cs.shareRatio > 0f) 0.8f else 0f)
+                                    val c = runCatching { Color(android.graphics.Color.parseColor(cs.category.color)) }.getOrDefault(MintPrimary)
+                                    if (sweep > 0f) {
+                                        drawArc(
+                                            color = c, startAngle = start, sweepAngle = sweep, useCenter = false,
+                                            topLeft = Offset(inset, inset), size = arcSize, style = Stroke(stroke)
+                                        )
                                     }
-                                }
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Image(
-                                        painter = painterResource(R.drawable.bust_mascot_normal),
-                                        contentDescription = null,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.size(44.dp).clip(CircleShape)
-                                    )
-                                    val top = shares.firstOrNull()
-                                    Text(if (top != null) "${top.category.name} ${(top.shareRatio * 100).toInt()}%" else "暂无支出",
-                                        fontSize = 9.sp, color = InkSecondary, fontWeight = FontWeight.SemiBold)
+                                    start += sweep
                                 }
                             }
-                            Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                if (shares.isEmpty()) {
-                                    Text("本账期暂无支出明细", fontSize = 12.sp, color = InkSecondary)
-                                } else {
-                                    shares.take(6).forEach { cs ->
-                                        val c = runCatching { Color(android.graphics.Color.parseColor(cs.category.color)) }.getOrDefault(MintPrimary)
-                                        Row(modifier = Modifier.fillMaxWidth().clickable { onDrillCategory(cs.category.id) }.padding(vertical = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically) {
-                                            Box(Modifier.size(9.dp).clip(RoundedCornerShape(3.dp)).background(c))
-                                            Spacer(Modifier.width(7.dp))
-                                            Text(cs.category.name, fontSize = 12.sp, modifier = Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
-                                            Text("${(cs.shareRatio * 100).toInt()}% · ${MoneyUtils.formatYuan(cs.netCents)}", fontSize = 11.sp, color = InkSecondary)
-                                        }
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Image(
+                                    painter = painterResource(R.drawable.bust_mascot_normal),
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.size(44.dp).clip(CircleShape)
+                                )
+                                val top = shares.firstOrNull()
+                                Text(
+                                    if (top != null) "${top.category.name} ${(top.shareRatio * 100).toInt()}%" else "暂无支出",
+                                    fontSize = 9.sp, color = InkSecondary, fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        val visibleShares = if (expandAllShares) shares else shares.take(6)
+                        Column(modifier = Modifier.weight(1f)) {
+                            if (shares.isEmpty()) {
+                                Text("本账期暂无支出明细", fontSize = 12.sp, color = InkSecondary)
+                            } else {
+                                visibleShares.forEach { cs ->
+                                    val c = runCatching { Color(android.graphics.Color.parseColor(cs.category.color)) }.getOrDefault(MintPrimary)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().clickable { onDrillCategory(cs.category.id) }.padding(vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(Modifier.size(9.dp).clip(RoundedCornerShape(3.dp)).background(c))
+                                        Spacer(Modifier.width(7.dp))
+                                        Text(cs.category.name, fontSize = 12.sp, modifier = Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+                                        Text("${(cs.shareRatio * 100).toInt()}% · ${MoneyUtils.formatYuan(cs.netCents)}", fontSize = 11.sp, color = InkSecondary)
                                     }
                                 }
                             }
@@ -160,8 +226,10 @@ fun StatsScreen(vm: AppViewModel, state: MainUiState, onDrillCategory: (Long) ->
                                 Text(MoneyUtils.formatYuan(pair.second).removePrefix("¥"), fontSize = 9.sp, color = if (isCur) MintDeep else InkFaint)
                                 Spacer(Modifier.height(4.dp))
                                 val h = (pair.second.toFloat() / maxV.toFloat() * 80f).coerceAtLeast(4f).dp
-                                Box(Modifier.width(24.dp).height(h).clip(RoundedCornerShape(8.dp, 8.dp, 4.dp, 4.dp))
-                                    .background(if (isCur) MintPrimary else MintSoft))
+                                Box(
+                                    Modifier.width(24.dp).height(h).clip(RoundedCornerShape(8.dp, 8.dp, 4.dp, 4.dp))
+                                        .background(if (isCur) MintPrimary else MintSoft)
+                                )
                                 Spacer(Modifier.height(6.dp))
                                 Text(pair.first, fontSize = 9.5.sp, color = if (isCur) MintDeep else InkSecondary, fontWeight = if (isCur) FontWeight.Bold else FontWeight.Normal)
                             }

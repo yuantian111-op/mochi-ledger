@@ -1,6 +1,8 @@
 package com.mochi.ledger
 
 import android.content.Context
+import com.mochi.ledger.capture.DiagnosticEngine
+import com.mochi.ledger.capture.DiagnosticSeverity
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
@@ -9,7 +11,38 @@ import java.util.Date
 import java.util.Locale
 
 object CrashLogger {
+    private const val STABILITY_PREFS_NAME = "mochi_stability_prefs"
+    private const val KEY_BG_EXCEPTION_COUNT = "bg_exception_count"
+    private val counterLock = Any()
+
     private fun crashFile(context: Context): File = File(context.filesDir, "crash_last.log")
+
+    private fun stabilityPrefs(context: Context) =
+        context.applicationContext.getSharedPreferences(STABILITY_PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun getBackgroundExceptionCount(context: Context): Int = synchronized(counterLock) {
+        runCatching {
+            stabilityPrefs(context).getInt(KEY_BG_EXCEPTION_COUNT, 0)
+        }.getOrDefault(0)
+    }
+
+    private fun incrementBackgroundExceptionCount(context: Context) {
+        synchronized(counterLock) {
+            runCatching {
+                val sp = stabilityPrefs(context)
+                val next = sp.getInt(KEY_BG_EXCEPTION_COUNT, 0) + 1
+                sp.edit().putInt(KEY_BG_EXCEPTION_COUNT, next).apply()
+            }
+        }
+    }
+
+    private fun resetBackgroundExceptionCount(context: Context) {
+        synchronized(counterLock) {
+            runCatching {
+                stabilityPrefs(context).edit().putInt(KEY_BG_EXCEPTION_COUNT, 0).apply()
+            }
+        }
+    }
 
     fun install(context: Context) {
         val appContext = context.applicationContext
@@ -24,10 +57,15 @@ object CrashLogger {
     }
 
     fun logBackgroundException(context: Context, tag: String, throwable: Throwable) {
+        val appContext = context.applicationContext
         try {
             val text = buildReport(Thread.currentThread(), RuntimeException("[$tag] background exception (caught)", throwable))
-            crashFile(context.applicationContext).writeText(text, Charsets.UTF_8)
+            crashFile(appContext).writeText(text, Charsets.UTF_8)
         } catch (_: Exception) { }
+        incrementBackgroundExceptionCount(appContext)
+        runCatching {
+            DiagnosticEngine.log(appContext, "CRASH_BG", "[$tag] ${throwable.javaClass.simpleName}", DiagnosticSeverity.WARN)
+        }
     }
 
     private fun buildReport(thread: Thread, throwable: Throwable): String {
@@ -45,5 +83,6 @@ object CrashLogger {
     fun clearCrashLog(context: Context) {
         val f = crashFile(context)
         if (f.exists()) f.delete()
+        resetBackgroundExceptionCount(context)
     }
 }

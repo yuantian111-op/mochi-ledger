@@ -3,6 +3,8 @@ package com.mochi.ledger
 import android.app.Application
 import android.content.Context
 import androidx.room.Room
+import androidx.room.RoomDatabase
+import com.mochi.ledger.capture.DiagnosticEngine
 import com.mochi.ledger.capture.NotificationHelper
 import com.mochi.ledger.data.db.AppDatabase
 import com.mochi.ledger.data.prefs.UserPrefs
@@ -10,6 +12,7 @@ import com.mochi.ledger.data.repo.AlertToSend
 import com.mochi.ledger.data.repo.LedgerRepository
 import com.mochi.ledger.parser.InternalKeywords
 import com.mochi.ledger.parser.NotificationParser
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -19,26 +22,46 @@ class MochiApp : Application() {
     lateinit var container: AppContainer
         private set
 
+    private val bgExceptionHandler = CoroutineExceptionHandler { _, e ->
+        CrashLogger.logBackgroundException(this, "MochiApp.appScope", e)
+    }
+
+    val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + bgExceptionHandler)
+
     override fun onCreate() {
         super.onCreate()
+        DiagnosticEngine.init(this)
         CrashLogger.install(this)
+        DiagnosticEngine.log(this, "APP", "MochiApp.onCreate v${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE})")
         NotificationHelper.ensureChannels(this)
-        container = AppContainer(this)
+        container = AppContainer(this, appScope)
         com.mochi.ledger.capture.TxNotificationListenerService.observeAccess(this)
-        com.mochi.ledger.capture.TxNotificationListenerService.recover(this)
-        val bgHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, e ->
-            CrashLogger.logBackgroundException(this, "AppStartup", e)
-        }
-        CoroutineScope(SupervisorJob() + Dispatchers.IO + bgHandler).launch {
-            container.repo.ensureSeedData()
-            container.repo.checkBudgetAlerts()
+        com.mochi.ledger.capture.TxNotificationListenerService.scheduleColdStartCheck(this, delayMs = 1_500L)
+        com.mochi.ledger.capture.ListenerWatchdog.syncSchedule(this)
+        com.mochi.ledger.capture.ListenerKeepAliveService.sync(this, fromForeground = false)
+        appScope.launch {
+            runCatching { container.repo.ensureSeedData() }
+                .onFailure { e -> CrashLogger.logBackgroundException(this@MochiApp, "AppStartup.seed", e) }
+            runCatching { container.repo.pruneOldIgnoredRawEvents() }
+                .onFailure { e -> CrashLogger.logBackgroundException(this@MochiApp, "AppStartup.prune", e) }
+            runCatching { container.repo.checkBudgetAlerts() }
+                .onFailure { e -> CrashLogger.logBackgroundException(this@MochiApp, "AppStartup.budgetAlerts", e) }
         }
     }
 }
 
-class AppContainer(private val appContext: Context) {
+class AppContainer(
+    private val appContext: Context,
+    private val appScope: CoroutineScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, e ->
+            CrashLogger.logBackgroundException(appContext, "AppContainer.appScope", e)
+        }
+    )
+) {
     val db: AppDatabase by lazy {
         Room.databaseBuilder(appContext, AppDatabase::class.java, "mochi_ledger.db")
+            .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
+            .addMigrations(AppDatabase.MIGRATION_1_2)
             .build()
     }
 
@@ -65,10 +88,14 @@ class AppContainer(private val appContext: Context) {
             userPrefs = userPrefs,
             parser = parser,
             onTxCreatedForNotify = { tx ->
-                CoroutineScope(Dispatchers.IO).launch {
-                    val cats = db.categoryDao().getAllSync()
-                    val name = tx.categoryId?.let { id -> cats.firstOrNull { it.id == id }?.name }
-                    NotificationHelper.postTxNotification(appContext, tx, name)
+                appScope.launch {
+                    runCatching {
+                        val cats = db.categoryDao().getAllSync()
+                        val name = tx.categoryId?.let { id -> cats.firstOrNull { it.id == id }?.name }
+                        NotificationHelper.postTxNotification(appContext, tx, name)
+                    }.onFailure { e ->
+                        CrashLogger.logBackgroundException(appContext, "AppContainer.onTxCreatedForNotify", e)
+                    }
                 }
             },
             onBudgetAlertForNotify = { alert ->
