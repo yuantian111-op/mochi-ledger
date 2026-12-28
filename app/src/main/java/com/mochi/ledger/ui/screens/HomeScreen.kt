@@ -34,8 +34,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mochi.ledger.domain.classify.ClassifyEngine
 import com.mochi.ledger.domain.cycle.CycleCalculator
 import com.mochi.ledger.domain.model.*
 import com.mochi.ledger.domain.stats.StatsEngine
@@ -126,6 +128,49 @@ internal fun buildDailyGroups(
         }
 }
 
+internal fun resolveHomeFooterHint(txs: List<TxModel>): String =
+    if (txs.any { it.type == TxType.EXCLUDED }) {
+        "提现/还款等内部互转已记录但不计入净支出，左滑可「恢复计入」；普通账单左滑可「改分类 / 不计入」"
+    } else {
+        "左滑账单可「改分类 / 不计入」，点按进入详情"
+    }
+
+internal fun resolveHomeStatusCapsule(
+    listenerLive: Boolean,
+    componentEnabled: Boolean,
+    permissionGranted: Boolean,
+    accessibilityLive: Boolean
+): Pair<String, Boolean> = when {
+    listenerLive && accessibilityLive -> "双引擎记账中 ›" to true
+    listenerLive -> "自动记账中 ›" to true
+    !componentEnabled -> "组件已停用 ›" to false
+    permissionGranted -> "记录采样未连接 ›" to false
+    else -> "开启自动记账 ›" to false
+}
+
+internal fun formatCycleQuickStatsLine(
+    incomeCents: Long,
+    netExpenseCents: Long,
+    excludedCount: Int
+): String {
+    val balanceCents = incomeCents - netExpenseCents
+    val base = "本月收入 ${MoneyUtils.formatYuan(incomeCents)} · 结余 ${MoneyUtils.formatYuan(balanceCents)}"
+    return if (excludedCount > 0) "$base · 互转 ${excludedCount} 笔" else base
+}
+
+internal fun formatCategoryLearnToast(
+    catName: String,
+    learnedMerchant: String?,
+    batchUpdatedCount: Int
+): String = when {
+    !learnedMerchant.isNullOrBlank() && batchUpdatedCount > 0 ->
+        "已记住「${learnedMerchant}」→ ${catName}，并同步确认 ${batchUpdatedCount} 笔同商户账单"
+    !learnedMerchant.isNullOrBlank() ->
+        "已记住「${learnedMerchant}」→ ${catName}，下次自动归类"
+    else ->
+        "已修改为「${catName}」"
+}
+
 internal fun resolveQuickEntryTimestamp(
     daysAgo: Int,
     nowMs: Long = System.currentTimeMillis(),
@@ -214,6 +259,7 @@ fun HomeScreen(
         buildDailyGroups(filteredTxs, state.settings.paydayEnabled)
     }
     val pendingCount = remember(state.txs) { state.txs.count { it.status == TxStatus.PENDING } }
+    val excludedCount = remember(state.txs) { state.txs.count { it.type == TxType.EXCLUDED } }
 
     Box(modifier = Modifier.fillMaxSize().background(BgApp)) {
         LazyColumn(
@@ -236,7 +282,12 @@ fun HomeScreen(
                         Text("Mochi 记账", fontSize = 21.sp, fontWeight = FontWeight.ExtraBold, color = InkPrimary)
                     }
                 val health = state.listenerHealth
-                val autoOk = health.isLive
+                val (capsuleLabel, autoOk) = resolveHomeStatusCapsule(
+                    listenerLive = health.isLive,
+                    componentEnabled = health.componentEnabled,
+                    permissionGranted = health.permissionGranted,
+                    accessibilityLive = state.accessibilityLive
+                )
                 Surface(
                     onClick = {
                         if (autoOk || !health.componentEnabled || health.permissionGranted) {
@@ -255,12 +306,7 @@ fun HomeScreen(
                             Box(Modifier.size(7.dp).clip(CircleShape).background(if (autoOk) IncomeGreen else AmberWarn))
                             Spacer(Modifier.width(6.dp))
                             Text(
-                            when {
-                                autoOk -> "自动记账中 ›"
-                                !health.componentEnabled -> "组件已停用 ›"
-                                health.permissionGranted -> "监听未连接 ›"
-                                else -> "开启自动记账 ›"
-                            },
+                                capsuleLabel,
                                 fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
                                 color = if (autoOk) MintDeep else AmberDeep
                             )
@@ -338,6 +384,18 @@ fun HomeScreen(
                                 fontSize = 28.sp, fontWeight = FontWeight.ExtraBold, color = InkPrimary
                             )
                             Spacer(Modifier.height(2.dp))
+                            Text(
+                                formatCycleQuickStatsLine(
+                                    incomeCents = state.summary.totalIncomeForBalanceCents,
+                                    netExpenseCents = state.summary.netExpenseCents,
+                                    excludedCount = excludedCount
+                                ),
+                                fontSize = 10.5.sp,
+                                color = InkSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(Modifier.height(3.dp))
                             val sub = when {
                                 !budget.enabled -> "未设置总预算 · 点击「预算」页设定"
                                 budget.level == "OVER" -> "已超支 ${MoneyUtils.formatYuan((state.summary.netExpenseCents - budget.budgetCents).coerceAtLeast(0))}"
@@ -386,8 +444,12 @@ fun HomeScreen(
 
             item {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(top = 12.dp, bottom = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Surface(
                         onClick = { pendingOnly = !pendingOnly },
@@ -399,8 +461,29 @@ fun HomeScreen(
                             "待确认 ($pendingCount)",
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                             fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
-                            color = if (pendingOnly) Color.White else AmberDeep
+                            color = if (pendingOnly) Color.White else AmberDeep,
+                            maxLines = 1
                         )
+                    }
+                    if (pendingCount > 0) {
+                        Surface(
+                            onClick = {
+                                vm.confirmAllPending { count ->
+                                    Toast.makeText(context, "已确认 $count 笔账单", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color(0xFFEDF9F6),
+                            border = BorderStroke(1.dp, Color(0xFFCDEEE8))
+                        ) {
+                            Text(
+                                "一键确认",
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                                color = MintDeep,
+                                maxLines = 1
+                            )
+                        }
                     }
                     Surface(
                         onClick = onOpenUnparsed,
@@ -409,7 +492,8 @@ fun HomeScreen(
                         Text(
                             "未识别通知 (${state.unparsedCount})",
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                            fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = PinkDeep
+                            fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = PinkDeep,
+                            maxLines = 1
                         )
                     }
                     Surface(
@@ -419,7 +503,8 @@ fun HomeScreen(
                         Text(
                             "记账设置 ›",
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                            fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MintDeep
+                            fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MintDeep,
+                            maxLines = 1
                         )
                     }
                 }
@@ -568,7 +653,7 @@ fun HomeScreen(
                 }
                 item {
                     Text(
-                        "左滑账单可「改分类 / 不计入」，点按进入详情",
+                        resolveHomeFooterHint(filteredTxs),
                         fontSize = 10.5.sp,
                         color = InkFaint,
                         modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
@@ -592,14 +677,57 @@ fun HomeScreen(
     }
 
     editCategoryTx?.let { tx ->
+        val txType = if (tx.type == TxType.INCOME) TxType.INCOME else TxType.EXPENSE
+        val typeCategories = remember(state.categories, txType) {
+            state.categories.filter { it.type == txType }
+        }
+        val recentCategoryIds = remember(state.txs, txType) {
+            state.txs
+                .asSequence()
+                .filter { it.type == txType && it.categoryId != null }
+                .sortedByDescending { it.occurredAt }
+                .mapNotNull { it.categoryId }
+                .take(30)
+                .toList()
+        }
+        val suggestedCategories = remember(
+            tx.id,
+            tx.merchant,
+            txType,
+            tx.occurredAt,
+            typeCategories,
+            state.rules,
+            recentCategoryIds
+        ) {
+            ClassifyEngine.suggestTopCategories(
+                merchant = tx.merchant,
+                type = txType,
+                occurredAt = tx.occurredAt,
+                categories = typeCategories,
+                rules = state.rules,
+                recentCategoryIds = recentCategoryIds
+            )
+        }
         CategoryPickerDialog(
             title = "修改分类",
             subtitle = "${tx.merchant} · ${MoneyUtils.formatYuan(tx.amountCents)}",
-            categories = state.categories.filter { it.type == if (tx.type == TxType.INCOME) TxType.INCOME else TxType.EXPENSE },
+            categories = typeCategories,
             selectedId = tx.categoryId,
             onDismiss = { editCategoryTx = null },
-            onConfirm = { catId, _ -> vm.updateCategory(tx.id, catId); editCategoryTx = null },
-            onExclude = { vm.markExcluded(tx.id); editCategoryTx = null }
+            onConfirm = { catId, _ ->
+                val catName = categoryNamesById[catId] ?: "新分类"
+                vm.updateCategoryAndSync(tx.id, catId) { learnSummary ->
+                    val toastText = formatCategoryLearnToast(
+                        catName = catName,
+                        learnedMerchant = learnSummary.learnedMerchant,
+                        batchUpdatedCount = learnSummary.batchUpdatedCount
+                    )
+                    Toast.makeText(context, toastText, Toast.LENGTH_SHORT).show()
+                }
+                editCategoryTx = null
+            },
+            onExclude = { vm.markExcluded(tx.id); editCategoryTx = null },
+            suggestedCategories = suggestedCategories
         )
     }
 
@@ -639,7 +767,8 @@ fun ManualAddDialog(
         }
     }
     val cents = MoneyUtils.parseToCents(amountText)
-    val amountValid = cents != null && cents > 0L
+    val validCents = cents?.takeIf { it > 0L }
+    val amountValid = validCents != null
     val amountError = amountText.isNotEmpty() && !amountValid
 
     AlertDialog(
@@ -705,9 +834,9 @@ fun ManualAddDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    if (amountValid && cents != null) {
+                    if (validCents != null) {
                         onSave(
-                            cents,
+                            validCents,
                             if (isExpense) TxType.EXPENSE else TxType.INCOME,
                             merchant.ifBlank { if (isExpense) "手动支出" else "手动收入" },
                             catId,

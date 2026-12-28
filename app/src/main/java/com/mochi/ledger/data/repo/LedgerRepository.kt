@@ -56,6 +56,11 @@ data class CsvPreview(
 
 data class AlertToSend(val title: String, val text: String, val isOver: Boolean)
 
+data class CategoryLearnSummary(
+    val learnedMerchant: String?,
+    val batchUpdatedCount: Int
+)
+
 class LedgerRepository(
     private val context: Context,
     private val db: AppDatabase,
@@ -65,6 +70,7 @@ class LedgerRepository(
     private val onBudgetAlertForNotify: ((AlertToSend) -> Unit)? = null
 ) {
     private val ingestMutex = Mutex()
+    @Volatile private var systemRulesSynced = false
     private val txDao = db.transactionDao()
     private val rawDao = db.rawEventDao()
     private val catDao = db.categoryDao()
@@ -73,19 +79,44 @@ class LedgerRepository(
     private val tombDao = db.tombstoneDao()
 
     suspend fun ensureSeedData(): Unit = ingestMutex.withLock {
+        if (systemRulesSynced && catDao.count() > 0) return@withLock
+        val json = context.assets.open("system_categories.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
         db.withTransaction {
-            if (catDao.count() > 0) return@withTransaction
-            val json = context.assets.open("system_categories.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val seed = DefaultDataLoader.load(json)
-            val wordsByName = DefaultDataLoader.wordGroups(json).toMap()
-            val rulesToInsert = mutableListOf<CategoryRuleEntity>()
-            for (cat in seed.categories) {
-                val newId = catDao.insertOne(cat)
-                val words = wordsByName[cat.name] ?: emptyList()
-                rulesToInsert.addAll(DefaultDataLoader.buildRulesForCategory(newId, words))
+            if (catDao.count() == 0) {
+                val seed = DefaultDataLoader.load(json)
+                val wordsByName = DefaultDataLoader.wordGroups(json).toMap()
+                val rulesToInsert = mutableListOf<CategoryRuleEntity>()
+                for (cat in seed.categories) {
+                    val newId = catDao.insertOne(cat)
+                    val words = wordsByName[cat.name] ?: emptyList()
+                    rulesToInsert.addAll(DefaultDataLoader.buildRulesForCategory(newId, words))
+                }
+                if (rulesToInsert.isNotEmpty()) ruleDao.insertAllReplace(rulesToInsert)
+            } else if (!systemRulesSynced) {
+                // 老用户增量补齐系统词库：仅新增尚不存在的 (source == "SYSTEM", categoryId, pattern)，
+                // 绝不修改或重新启用任何 USER 规则或已被用户改/禁用的 SYSTEM 规则。
+                val existingCats = catDao.getAllSync().associateBy { it.name }
+                val existingSystemKeys = ruleDao.getAllSync()
+                    .filter { it.source == "SYSTEM" }
+                    .map { it.categoryId to it.pattern.trim().lowercase() }
+                    .toSet()
+                val wordsByName = DefaultDataLoader.wordGroups(json).toMap()
+                val missingRules = mutableListOf<CategoryRuleEntity>()
+                for ((catName, words) in wordsByName) {
+                    val cat = existingCats[catName] ?: continue
+                    val toAdd = words.filter { w ->
+                        w.isNotBlank() && (cat.id to w.trim().lowercase()) !in existingSystemKeys
+                    }
+                    if (toAdd.isNotEmpty()) {
+                        missingRules.addAll(DefaultDataLoader.buildRulesForCategory(cat.id, toAdd))
+                    }
+                }
+                if (missingRules.isNotEmpty()) {
+                    ruleDao.insertAllReplace(missingRules)
+                }
             }
-            if (rulesToInsert.isNotEmpty()) ruleDao.insertAllReplace(rulesToInsert)
         }
+        systemRulesSynced = true
     }
 
     fun observeTransactionsInWindow(startMs: Long, endMsExclusive: Long): Flow<List<TxModel>> =
@@ -345,6 +376,75 @@ class LedgerRepository(
             }
         }
         checkBudgetAlerts()
+    }
+
+    /**
+     * 更新分类、学习商户 USER 规则（跳过泛称商户），并同步归类库中同商户核心词、同类型、
+     * 仍为 PENDING 且未被用户手改过的其他待确认交易。
+     */
+    suspend fun updateCategoryLearnAndSync(txId: Long, categoryId: Long): CategoryLearnSummary {
+        val summary = ingestMutex.withLock {
+            db.withTransaction {
+                val cur = txDao.getByIdSync(txId) ?: return@withTransaction CategoryLearnSummary(null, 0)
+                val now = System.currentTimeMillis()
+                txDao.update(
+                    cur.copy(
+                        categoryId = categoryId, status = "CONFIRMED", confidence = "HIGH",
+                        userEdited = true, updatedAt = now
+                    )
+                )
+                val core = ClassifyEngine.merchantCore(cur.merchant)
+                if (core.isBlank() || ClassifyEngine.isGenericMerchant(cur.merchant)) {
+                    return@withTransaction CategoryLearnSummary(learnedMerchant = null, batchUpdatedCount = 0)
+                }
+                val exist = ruleDao.findUserByPattern(core)
+                if (exist != null) {
+                    ruleDao.update(exist.copy(categoryId = categoryId, enabled = true, priority = 100, hitCount = exist.hitCount + 1))
+                } else {
+                    ruleDao.insert(
+                        CategoryRuleEntity(
+                            id = 0L, matchType = "CONTAINS", pattern = core, categoryId = categoryId,
+                            priority = 100, source = "USER", enabled = true, hitCount = 1
+                        )
+                    )
+                }
+                var batchCount = 0
+                val allTxs = txDao.getAllSync()
+                for (other in allTxs) {
+                    if (other.id == txId) continue
+                    if (other.type != cur.type || other.status != "PENDING" || other.userEdited) continue
+                    if (ClassifyEngine.merchantCore(other.merchant).equals(core, ignoreCase = true)) {
+                        txDao.update(
+                            other.copy(
+                                categoryId = categoryId,
+                                status = "CONFIRMED",
+                                confidence = "HIGH",
+                                updatedAt = now
+                            )
+                        )
+                        batchCount++
+                    }
+                }
+                CategoryLearnSummary(learnedMerchant = core, batchUpdatedCount = batchCount)
+            }
+        }
+        checkBudgetAlerts()
+        return summary
+    }
+
+    /** 批量确认指定账期内所有未排除的待确认交易，返回更新条数 */
+    suspend fun confirmAllPendingInWindow(startMs: Long, endMsExclusive: Long): Int {
+        return ingestMutex.withLock {
+            db.withTransaction {
+                val now = System.currentTimeMillis()
+                val targets = txDao.getInRangeSync(startMs, endMsExclusive)
+                    .filter { it.status == "PENDING" && it.type != "EXCLUDED" }
+                for (tx in targets) {
+                    txDao.update(tx.copy(status = "CONFIRMED", updatedAt = now))
+                }
+                targets.size
+            }
+        }
     }
 
     suspend fun updateTxFields(

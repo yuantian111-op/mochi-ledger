@@ -22,13 +22,9 @@ android {
         applicationId = "com.mochi.ledger"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "0.8.3"
+        versionCode = 19
+        versionName = "0.9.5"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        ndk {
-            // 只打 64 位（真机 arm64-v8a + 模拟器 x86_64），控制离线 OCR 原生库体积
-            abiFilters += listOf("arm64-v8a", "x86_64")
-        }
     }
 
     signingConfigs {
@@ -47,12 +43,20 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            ndk {
+                // Release 仅保留真机 arm64-v8a，剔除 x86_64 瘦身约 11.1 MB
+                abiFilters += listOf("arm64-v8a")
+            }
             if (keystorePropertiesFile.exists()) {
                 signingConfig = signingConfigs.getByName("release")
             }
         }
         debug {
             applicationIdSuffix = ""
+            ndk {
+                // Debug 保留 arm64-v8a + x86_64 兼容模拟器
+                abiFilters += listOf("arm64-v8a", "x86_64")
+            }
         }
     }
 

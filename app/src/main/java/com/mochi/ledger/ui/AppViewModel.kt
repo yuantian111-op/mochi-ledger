@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.mochi.ledger.AppContainer
 import com.mochi.ledger.CrashLogger
+import com.mochi.ledger.capture.BillAccessibilityService
 import com.mochi.ledger.capture.DiagnosticEngine
 import com.mochi.ledger.capture.DiagnosticSeverity
 import com.mochi.ledger.capture.ListenerHealthState
@@ -13,6 +14,7 @@ import com.mochi.ledger.capture.ListenerKeepAliveService
 import com.mochi.ledger.capture.ListenerWatchdog
 import com.mochi.ledger.capture.TxNotificationListenerService
 import com.mochi.ledger.data.prefs.UserSettings
+import com.mochi.ledger.data.repo.CategoryLearnSummary
 import com.mochi.ledger.data.repo.CsvPreview
 import com.mochi.ledger.data.repo.LedgerRepository
 import com.mochi.ledger.domain.budget.BudgetEngine
@@ -57,7 +59,8 @@ data class MainUiState(
     val hasSalaryInWindow: Boolean = false,
     val permissionGranted: Boolean = false,
     val listenerConnected: Boolean = false,
-    val listenerHealth: ListenerHealthState = ListenerHealthState()
+    val listenerHealth: ListenerHealthState = ListenerHealthState(),
+    val accessibilityLive: Boolean = false
 )
 
 private data class ComboA(
@@ -71,7 +74,8 @@ private data class ComboA(
 private data class ComboB(
     val rules: List<CategoryRuleModel>,
     val unparsedCount: Int,
-    val health: ListenerHealthState
+    val health: ListenerHealthState,
+    val accessibilityLive: Boolean
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -89,6 +93,7 @@ class AppViewModel(
 
     private val _windowOffset = MutableStateFlow(0)
     private val _listenerHealth = TxNotificationListenerService.health
+    private val _accessibilityLive = BillAccessibilityService.liveConnected
 
     // 长时间驻留或跨年回到前台时，不继续展示上一个自然日所属账期。
     private val shanghai = java.time.ZoneId.of("Asia/Shanghai")
@@ -134,7 +139,12 @@ class AppViewModel(
 
     val uiState: StateFlow<MainUiState> = combine(
         aFlow,
-        combine(repo.observeAllRules(), repo.observeUnparsedCount(), _listenerHealth) { r, u, h -> ComboB(r, u, h) }
+        combine(
+            repo.observeAllRules(),
+            repo.observeUnparsedCount(),
+            _listenerHealth,
+            _accessibilityLive
+        ) { r, u, h, a -> ComboB(r, u, h, a) }
     ) { (base, budgetsRaw, cats), cb ->
         val items = budgetsRaw.filter { it.scope == "CATEGORY" }.map { bm ->
             val cat = cats.firstOrNull { it.id == bm.categoryId }
@@ -149,7 +159,8 @@ class AppViewModel(
             unparsedCount = cb.unparsedCount,
             permissionGranted = cb.health.permissionGranted && cb.health.componentEnabled,
             listenerConnected = cb.health.isLive,
-            listenerHealth = cb.health
+            listenerHealth = cb.health,
+            accessibilityLive = cb.accessibilityLive
         )
     }.flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, MainUiState())
@@ -292,6 +303,31 @@ class AppViewModel(
     fun updateCategory(txId: Long, catId: Long) {
         launchSafeIo("updateCategory", "修改分类失败，请重试") {
             repo.updateCategoryAndLearn(txId, catId)
+        }
+    }
+
+    fun updateCategoryAndSync(
+        txId: Long,
+        catId: Long,
+        onResult: (CategoryLearnSummary) -> Unit = {}
+    ) {
+        launchSafeIo("updateCategoryAndSync", "修改分类失败，请重试") {
+            val summary = repo.updateCategoryLearnAndSync(txId, catId)
+            withContext(Dispatchers.Main) { onResult(summary) }
+        }
+    }
+
+    fun confirmAllPending(onResult: (Int) -> Unit = {}) {
+        val window = uiState.value.selectedWindow
+        launchSafeIo("confirmAllPending", "一键确认账单失败，请重试") {
+            val targetWindow = if (window.endMsExclusive > window.startMs) {
+                window
+            } else {
+                val s = prefs.getSnapshot()
+                CycleCalculator.windowFor(s.paydayEnabled, s.paydayDay, System.currentTimeMillis())
+            }
+            val count = repo.confirmAllPendingInWindow(targetWindow.startMs, targetWindow.endMsExclusive)
+            withContext(Dispatchers.Main) { onResult(count) }
         }
     }
     fun markExcluded(txId: Long) {

@@ -37,6 +37,23 @@ object ListenerHealthMonitor {
     }
 
     /**
+     * 3 参重载：处于 TIMEOUT / REJECTED 长休眠期时，允许 APP_RESUME / SYSTEM_EVENT / WATCHDOG
+     * 立即抢占重启快速连接；仅在前 10 秒的 FIRST / SECOND 握手期保护不被打断。
+     */
+    fun shouldPreemptRetries(
+        trigger: RecoveryTrigger,
+        retriesActive: Boolean,
+        retryState: RetryState
+    ): Boolean = when (trigger) {
+        RecoveryTrigger.USER_MANUAL,
+        RecoveryTrigger.USER_FORCE_RESET -> true
+        RecoveryTrigger.APP_RESUME,
+        RecoveryTrigger.SYSTEM_EVENT,
+        RecoveryTrigger.WATCHDOG ->
+            !retriesActive || retryState == RetryState.TIMEOUT || retryState == RetryState.REJECTED
+    }
+
+    /**
      * 仅用于组件翻转冷却保护（自动 recover 路径不再调用 DISABLED -> ENABLED 翻转）。
      */
     fun shouldAutoToggleComponent(

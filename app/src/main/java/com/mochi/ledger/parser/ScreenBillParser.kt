@@ -26,7 +26,8 @@ data class ScreenBillItem(
     val note: String,
     val rawSummary: String,
     val pseudoOrderNo: String, // 确定性伪单号，复用 order_no 唯一索引实现绝对幂等
-    val payMethod: String? = null
+    val payMethod: String? = null,
+    val realOrderNo: String? = null
 )
 
 object ScreenBillParser {
@@ -35,15 +36,20 @@ object ScreenBillParser {
     // 金额节点：整串（去空格）是数字金额（可带 ¥/￥/RMB、正负号、逗号、元后缀）
     private val AMOUNT_NODE_RE = Regex("^[+\\-−]?\\s*(?:[¥￥]|RMB|CNY)?\\s*[0-9]{1,7}(?:,[0-9]{3})*\\.[0-9]{2}\\s*元?$", RegexOption.IGNORE_CASE)
     private val AMOUNT_VALUE_RE = Regex("([0-9]{1,7}(?:,[0-9]{3})*\\.[0-9]{2})")
-    private val PAID_LABEL_WORDS = listOf("实付金额", "实付", "实扣金额", "实扣", "实际支付", "实际扣款", "合计实付", "应付金额")
+    private val PAID_LABEL_WORDS = listOf(
+        "实付金额", "实付", "实扣金额", "实扣", "实际支付", "实际扣款", "合计实付", "应付金额",
+        "提现金额", "转账金额", "扣款金额", "支付金额", "收款金额", "交易金额"
+    )
     private val INTERFERENCE_LABEL_WORDS = listOf(
         "原价", "商品总价", "订单金额", "优惠金额", "已优惠", "优惠", "立减", "满减", "抵扣",
-        "已省", "节省", "红包抵扣", "券抵扣", "代金券", "余额", "可用余额", "剩余额度", "可用额度", "返现"
+        "已省", "节省", "红包抵扣", "券抵扣", "代金券", "余额", "可用余额", "剩余额度", "可用额度", "返现",
+        "服务费", "手续费", "免费额度", "剩余免费额度", "零钱余额", "账户余额"
     )
     private val METADATA_PREFIXES = listOf(
         "支付方式", "付款方式", "交易时间", "支付时间", "创建时间", "单号", "交易单号", "商户单号",
         "订单号", "商品说明", "当前状态", "收款方", "付款方", "转账备注", "备注", "账单详情",
-        "原价", "优惠", "立减", "满减", "抵扣", "实付", "实扣", "已优惠", "已省"
+        "原价", "优惠", "立减", "满减", "抵扣", "实付", "实扣", "已优惠", "已省",
+        "服务费", "手续费", "提现金额", "到账银行卡", "提现银行", "预计到账", "提现时间", "转账时间", "收款时间", "账单分类"
     )
 
     private val NOISE_EXACT = setOf(
@@ -52,6 +58,22 @@ object ScreenBillParser {
         "查看详情", "更多", "加载中...", "加载中…", "到底了", "没有更多了", "返回", "搜索", "完成",
         "币种", "人民币", "对账单", "申请转账电子凭证", "下载账单", "开具交易流水证明"
     )
+    private val INVALID_ASSET_MERCHANTS = setOf(
+        "余额", "可用余额", "可用余额(元)", "可用余额（元）",
+        "余额(元)", "余额（元）", "总资产", "零钱", "我的零钱", "账户余额", "零钱余额"
+    )
+    private fun cleanCandidateMerchant(raw: String): String =
+        raw.trim().trim('|', '@', '·', '•', '：', ':', ' ', '\t')
+
+    private fun isInvalidAssetMerchant(raw: String): Boolean {
+        val cleaned = cleanCandidateMerchant(raw).replace(" ", "")
+        if (cleaned.isEmpty()) return true
+        if (cleaned in INVALID_ASSET_MERCHANTS) return true
+        return cleaned.startsWith("可用余额") ||
+            cleaned.startsWith("账户余额") ||
+            cleaned.startsWith("零钱余额") ||
+            cleaned == "总资产"
+    }
     private val TYPE_TAGS = setOf(
         "商户消费", "扫二维码付款", "二维码收款", "微信红包", "红包", "转账", "群收款", "AA收款",
         "亲属卡交易", "信用卡还款", "零钱通转入", "零钱通转出", "零钱提现", "充值", "提现",
@@ -73,20 +95,21 @@ object ScreenBillParser {
         val cleaned = nodes.mapNotNull { n ->
             val t = n.text.trim()
             if (t.isEmpty()) null else n.copy(text = t)
-        }.filter { it.top > 40 } // 略过极顶部系统状态栏
+        }.filter { (it.top == 0 && it.bottom == 0) || it.top > 40 } // 略过极顶部系统状态栏，保留 XWeb 虚拟节点 (0,0,0,0)
 
         val rawAmountAnchors = cleaned.filter {
             val compact = it.text.replace(" ", "")
             AMOUNT_NODE_RE.matches(compact) && AMOUNT_VALUE_RE.find(compact)?.groupValues?.get(1)?.let { num ->
-                // 排除年份误识金额 2026.00 等
-                !(num.startsWith("20") && num.endsWith(".00") && num.length >= 7)
+                // 排除年份误识金额 2026.00 等，并过滤 0.00 服务费/零额节点
+                !(num.startsWith("20") && num.endsWith(".00") && num.length >= 7) &&
+                    (MoneyUtils.parseAbsToCents(num) ?: 0L) > 0L
             } == true
         }.sortedBy { it.top }
 
         // 对齐 NotificationParser 锚定思想：剔除同行/内联标为原价/优惠/立减/抵扣/余额的干扰金额；若存在「实付/实扣」锚点则优先保留实付
         val labeledInlinePaid = cleaned.filter { n ->
             val t = n.text.trim()
-            PAID_LABEL_WORDS.any { t.contains(it) } && AnchoredAmountExtractor.extract(t) != null
+            PAID_LABEL_WORDS.any { t.contains(it) } && (AnchoredAmountExtractor.extract(t) ?: 0L) > 0L
         }
         val filteredStandalone = filterInterferenceAmountNodes(rawAmountAnchors, cleaned)
         val amountAnchors = when {
@@ -194,12 +217,25 @@ object ScreenBillParser {
                     !compact.startsWith("本月") &&
                     !compact.startsWith("合计") &&
                     !isAmountLabelLine(t) &&
+                    !isInvalidAssetMerchant(t) &&
                     compact != amtText.replace(" ", "")
             }
 
-            val mainMerchant = extractMultiLineMerchant(infoNodes)
-                ?: texts.firstOrNull { it !in NOISE_EXACT && !isDateOrTimeOnly(it.replace(" ", "")) && !isAmountLabelLine(it) }?.trim()
-                ?: "微信/支付宝账单"
+            val rawMerchantCandidate = extractMultiLineMerchant(infoNodes)
+                ?: texts.firstOrNull {
+                    it !in NOISE_EXACT &&
+                        !isDateOrTimeOnly(it.replace(" ", "")) &&
+                        !isAmountLabelLine(it) &&
+                        !isInvalidAssetMerchant(it)
+                }?.trim()
+
+            // 若整条候选商户只剩「余额 / 可用余额(元) / 总资产 / 零钱」等资产词，直接跳过绝不产出虚假账单
+            if (rawMerchantCandidate == null) {
+                val hasOnlyAssetText = texts.any { isInvalidAssetMerchant(it) }
+                if (hasOnlyAssetText) continue
+            }
+            val mainMerchant = cleanCandidateMerchant(rawMerchantCandidate ?: "微信/支付宝账单")
+            if (isInvalidAssetMerchant(mainMerchant)) continue
 
             // 副说明（商品说明或类型标签）
             val extras = infoNodes.map { it.text }.filter { it != mainMerchant && !mainMerchant.contains(it) }.take(2).joinToString(" · ")
@@ -231,12 +267,43 @@ object ScreenBillParser {
     internal fun isRowLabeled(anchor: ScreenTextNode, allNodes: List<ScreenTextNode>, keywords: List<String>): Boolean {
         val inline = anchor.text.trim()
         if (keywords.any { inline.contains(it) }) return true
-        val tol = maxOf(20, (anchor.bottom - anchor.top) / 2 + 12)
-        return allNodes.any { other ->
+        // XWeb 虚拟节点（0,0,0,0）无几何坐标，改用阅读顺序的前一节点匹配标签
+        if (anchor.left == 0 && anchor.right == 0 && anchor.top == 0 && anchor.bottom == 0) {
+            val idx = allNodes.indexOfFirst { it === anchor }.takeIf { it >= 0 }
+                ?: allNodes.indexOfFirst {
+                    it.text == anchor.text && it.left == 0 && it.right == 0 && it.top == 0 && it.bottom == 0
+                }
+            if (idx > 0) {
+                val prevText = allNodes[idx - 1].text.trim().trimEnd(':', '：', ' ')
+                return keywords.any { kw -> prevText == kw || (prevText.endsWith(kw) && prevText.length <= kw.length + 3) }
+            }
+            return false
+        }
+        val anchorH = (anchor.bottom - anchor.top).coerceAtLeast(20)
+        val tol = maxOf(20, anchorH / 2 + 12)
+        val hasSameRowLeftLabel = allNodes.any { other ->
             other !== anchor &&
                 kotlin.math.abs(other.centerY - anchor.centerY) <= tol &&
                 other.right <= anchor.right + 10 &&
                 keywords.any { other.text.contains(it) }
+        }
+        if (hasSameRowLeftLabel) return true
+        // 兼容标签在上、金额紧贴正下方的布局（如「提现金额」在上一行，「¥100.00」在下一行）
+        val anchorCenterX = (anchor.left + anchor.right) / 2
+        val verticalGapLimit = maxOf(48, anchorH + 16)
+        return allNodes.any { other ->
+            if (other === anchor) return@any false
+            val ot = other.text.trim().trimEnd(':', '：', ' ')
+            val matchedKw = keywords.firstOrNull { kw -> ot == kw || ot.endsWith(kw) && ot.length <= kw.length + 3 }
+                ?: return@any false
+            val gapY = anchor.top - other.bottom
+            if (gapY < -6 || gapY > verticalGapLimit) return@any false
+            val otherCenterX = (other.left + other.right) / 2
+            val horizOverlap = other.left <= anchor.right && other.right >= anchor.left
+            val horizAligned = horizOverlap ||
+                kotlin.math.abs(other.left - anchor.left) <= 100 ||
+                kotlin.math.abs(otherCenterX - anchorCenterX) <= 140
+            horizAligned && matchedKw.isNotEmpty()
         }
     }
 

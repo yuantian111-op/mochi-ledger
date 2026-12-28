@@ -38,6 +38,9 @@ import com.mochi.ledger.ui.theme.InkPrimary
 import com.mochi.ledger.ui.theme.InkSecondary
 import com.mochi.ledger.ui.theme.MintDeep
 import com.mochi.ledger.ui.theme.MintPrimary
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal data class RomAutoStartTarget(
     val vendor: String,
@@ -242,10 +245,12 @@ internal fun ListenerPanel(
     onToggleKeepAlive: ((Boolean) -> Unit)? = null
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val service = TxNotificationListenerService
     val health by service.health.collectAsStateWithLifecycle()
     val keepAliveRunning by ListenerKeepAliveService.isRunning.collectAsStateWithLifecycle()
     val keepAlivePrefEnabled = state.settings.keepAliveForegroundEnabled
+    var probing by remember { mutableStateOf(false) }
 
     val status = health.status
     val active = health.isLive
@@ -328,16 +333,35 @@ internal fun ListenerPanel(
                     } else if (!active) {
                         openNotificationAccess(context, listOnly = true)
                     } else {
-                        service.recover(context, RecoveryTrigger.USER_MANUAL, scanIfLive = true)
+                        if (probing) return@Button
+                        probing = true
+                        scope.launch {
+                            try {
+                                val alive = withContext(Dispatchers.IO) {
+                                    service.checkLivenessAndRecover(context, "manual_panel_check")
+                                }
+                                if (alive) {
+                                    service.recover(context, RecoveryTrigger.USER_MANUAL, scanIfLive = true)
+                                    Toast.makeText(context, "记录采样连接正常，正在检查通知栏", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    service.refreshHealth(context)
+                                    Toast.makeText(context, "检测到连接已失效，正在自动重新连接…", Toast.LENGTH_LONG).show()
+                                }
+                            } finally {
+                                probing = false
+                            }
+                        }
                     }
                 },
+                enabled = !active || !probing,
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(containerColor = green, contentColor = Color.White)
             ) {
                 Text(
                     when {
                         !componentEnabled -> "恢复监听组件并打开授权页"
-                        active -> "检查通知栏漏记"
+                        active && probing -> "正在探活检测…"
+                        active -> "探活并检查通知栏漏记"
                         else -> "打开通知使用权列表"
                     },
                     color = Color.White
@@ -529,6 +553,13 @@ internal fun ListenerPanel(
                     lineHeight = 18.sp
                 )
             }
+
+            Text(
+                "若微信/支付宝消费未计入，请确认两者均已开启『通知显示消息详情』，或在自动记账页开启『支付页辅助』兜底。",
+                color = InkSecondary,
+                fontSize = 11.5.sp,
+                lineHeight = 17.sp
+            )
         }
     }
 }

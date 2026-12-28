@@ -119,6 +119,23 @@ fun CategoryBadge(icon: String, colorHex: String, size: Int = 42) {
     }
 }
 
+private val INTERNAL_TRANSFER_KEYWORDS = listOf(
+    "提现", "还款", "零钱通", "余额宝", "转账", "信用卡",
+    "零钱充值", "余额充值", "充值零钱", "内部互转"
+)
+
+internal fun isInternalTransferExcluded(tx: TxModel): Boolean {
+    if (tx.type != TxType.EXCLUDED) return false
+    val text = "${tx.merchant} ${tx.note}"
+    return INTERNAL_TRANSFER_KEYWORDS.any { text.contains(it) }
+}
+
+internal fun resolveExcludedDisplayLabel(tx: TxModel): String =
+    if (isInternalTransferExcluded(tx)) "内部互转·不计收支" else "不计收支"
+
+internal fun resolveExcludedBadgeText(tx: TxModel): String =
+    if (isInternalTransferExcluded(tx)) "内部互转" else "不计入"
+
 @Composable
 fun TransactionRowItem(
     tx: TxModel,
@@ -190,11 +207,28 @@ fun TransactionRowItem(
                 )
                 Spacer(Modifier.height(3.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    val isInternalExcluded = isInternalTransferExcluded(tx)
+                    val subtitleLabel = if (isExcluded) {
+                        if (isInternalExcluded) {
+                            resolveExcludedDisplayLabel(tx)
+                        } else {
+                            category?.name ?: resolveExcludedDisplayLabel(tx)
+                        }
+                    } else {
+                        category?.name ?: "未分类"
+                    }
                     Text(
-                        text = listOfNotNull(category?.name ?: if (isExcluded) "不计收支" else "未分类", tx.payMethod).joinToString(" · "),
-                        fontSize = 11.sp, color = InkSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis
+                        text = listOfNotNull(subtitleLabel, tx.payMethod).joinToString(" · "),
+                        fontSize = 11.sp, color = InkSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
-                    if (isExcluded) MiniTag("不计入", Color(0xFFF2F4F7), InkSecondary)
+                    if (isExcluded) {
+                        MiniTag(
+                            text = resolveExcludedBadgeText(tx),
+                            bg = if (isInternalExcluded) Color(0xFFEAF3FB) else Color(0xFFF2F4F7),
+                            fg = if (isInternalExcluded) Color(0xFF2B6CB0) else InkSecondary
+                        )
+                    }
                     else if (tx.isRefundOffset) MiniTag("退款冲抵", MintSoft, MintDeep)
                     else if (tx.isPendingRefund) MiniTag("待确认退款", AmberSoft, AmberDeep)
                     else if (tx.status == TxStatus.PENDING) MiniTag("待确认", AmberSoft, AmberDeep)
@@ -285,9 +319,17 @@ fun CategoryPickerDialog(
     showExcludeButton: Boolean = true,
     onDismiss: () -> Unit,
     onConfirm: (Long, Boolean) -> Unit, // categoryId, 是否标为不计入
-    onExclude: (() -> Unit)? = null
+    onExclude: (() -> Unit)? = null,
+    suggestedCategories: List<CategoryModel> = emptyList()
 ) {
     val options = remember(categories) { filterSelectableCategories(categories) }
+    val validSuggestions = remember(suggestedCategories, options) {
+        val optionIds = options.map { it.id }.toSet()
+        suggestedCategories
+            .filter { it.enabled && it.id in optionIds }
+            .distinctBy { it.id }
+            .take(3)
+    }
     var sel by remember(selectedId, options) {
         mutableStateOf(
             if (selectedId != null && options.any { it.id == selectedId }) selectedId
@@ -316,6 +358,58 @@ fun CategoryPickerDialog(
                     .heightIn(max = 360.dp)
                     .verticalScroll(rememberScrollState())
             ) {
+                if (validSuggestions.isNotEmpty()) {
+                    Text(
+                        "猜你想选",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MintDeep
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        validSuggestions.forEach { cat ->
+                            val isSel = cat.id == sel
+                            Surface(
+                                onClick = {
+                                    sel = cat.id
+                                    onConfirm(cat.id, learnRule)
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                color = MintSoft,
+                                border = BorderStroke(
+                                    width = if (isSel) 1.5.dp else 1.dp,
+                                    color = if (isSel) MintPrimary else Color(0xFFC5EBE4)
+                                )
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = AppIcons.category(cat.icon),
+                                        contentDescription = null,
+                                        tint = MintDeep,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(
+                                        cat.name,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MintDeep,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                }
                 if (options.isEmpty()) {
                     Text("当前类型暂无可用分类", fontSize = 12.sp, color = InkSecondary)
                 } else {

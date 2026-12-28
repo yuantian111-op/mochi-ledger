@@ -15,6 +15,8 @@ import com.mochi.ledger.CrashLogger
 import com.mochi.ledger.MochiApp
 import com.mochi.ledger.domain.model.PKG_ALIPAY
 import com.mochi.ledger.domain.model.PKG_WECHAT
+import com.mochi.ledger.parser.AnchoredAmountExtractor
+import com.mochi.ledger.parser.NotificationPrefilter
 import com.mochi.ledger.parser.PaymentNotification
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -56,6 +58,28 @@ class TxNotificationListenerService : NotificationListenerService() {
             }
         }
         return binder
+    }
+
+    override fun onRebind(intent: Intent?) {
+        super.onRebind(intent)
+        val app = applicationContext
+        boundInstance = this
+        DiagnosticEngine.log(app, "NLS", "onRebind")
+        disconnectDebounceJob?.cancel()
+        disconnectDebounceJob = null
+        coldStartCheckJob?.cancel()
+        coldStartCheckJob = null
+        syncHealth(app)
+        bindProbeJob?.cancel()
+        bindProbeJob = scope.launch {
+            delay(BIND_PROBE_DELAY_MS)
+            if (current == null && boundInstance === this@TxNotificationListenerService) {
+                val alive = runCatching { this@TxNotificationListenerService.activeNotifications }.getOrNull() != null
+                if (alive && current == null && boundInstance === this@TxNotificationListenerService) {
+                    markConnected(this@TxNotificationListenerService, triggerScan = true)
+                }
+            }
+        }
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -153,19 +177,27 @@ class TxNotificationListenerService : NotificationListenerService() {
                 activeNotifications
             } catch (e: Exception) {
                 CrashLogger.logBackgroundException(applicationContext, "TxNotificationListenerService.scan", e)
-                DiagnosticEngine.log(applicationContext, "NLS", "scan failed: ${e.javaClass.simpleName}", DiagnosticSeverity.FAIL)
+                DiagnosticEngine.log(applicationContext, "NLS", "ZOMBIE_DETECTED reason=scan err=${e.javaClass.simpleName}", DiagnosticSeverity.FAIL)
                 lastErrorMsg = "读取通知栏失败：${e.javaClass.simpleName}"
                 lastErrorCritical = true
-                scanStatus.value = "通知栏检查失败，请稍后重试"
+                scanStatus.value = "通知栏连接失效，正在自动恢复…"
+                if (current === this@TxNotificationListenerService) current = null
+                if (boundInstance === this@TxNotificationListenerService) boundInstance = null
+                live.value = false
                 syncHealth(applicationContext)
+                recover(applicationContext, RecoveryTrigger.WATCHDOG, scanIfLive = true)
                 return@launch
             }
             if (snapshot == null) {
-                DiagnosticEngine.log(applicationContext, "NLS", "scan returned null snapshot", DiagnosticSeverity.FAIL)
+                DiagnosticEngine.log(applicationContext, "NLS", "ZOMBIE_DETECTED reason=scan err=null_snapshot", DiagnosticSeverity.FAIL)
                 lastErrorMsg = "系统返回空的通知栏快照"
                 lastErrorCritical = true
-                scanStatus.value = "通知栏检查失败，请稍后重试"
+                scanStatus.value = "通知栏连接失效，正在自动恢复…"
+                if (current === this@TxNotificationListenerService) current = null
+                if (boundInstance === this@TxNotificationListenerService) boundInstance = null
+                live.value = false
                 syncHealth(applicationContext)
+                recover(applicationContext, RecoveryTrigger.WATCHDOG, scanIfLive = true)
                 return@launch
             }
             DiagnosticEngine.log(applicationContext, "NLS", "scan fetched ${snapshot.size} active notifications")
@@ -185,38 +217,52 @@ class TxNotificationListenerService : NotificationListenerService() {
                 var failed = false
                 val c = app.container
                 val debugMode = runCatching { c.userPrefs.getSnapshot().debugCaptureEnabled }.getOrDefault(false)
-                val nonSummaryGroups = siblingContext
-                    .filter { (it.notification.flags and android.app.Notification.FLAG_GROUP_SUMMARY) == 0 }
-                    .mapNotNull { sbn -> sbn.notification.group?.let { "${sbn.packageName}|$it" } ?: sbn.packageName }
-                    .toSet()
+                val nonSummaryGroups = collectPaymentSiblingGroupTokens(siblingContext)
                 val liveNonSummaryGroups: Set<String> by lazy {
                     if (replay) {
                         nonSummaryGroups
                     } else {
-                        runCatching { activeNotifications }
-                            .getOrNull()
-                            .orEmpty()
-                            .filter { (it.notification.flags and android.app.Notification.FLAG_GROUP_SUMMARY) == 0 }
-                            .map { sbn -> sbn.notification.group?.let { "${sbn.packageName}|$it" } ?: sbn.packageName }
-                            .toSet()
+                        collectPaymentSiblingGroupTokens(
+                            runCatching { activeNotifications }.getOrNull().orEmpty().toList()
+                        )
                     }
                 }
 
                 for (event in events) {
                     if (DiagnosticEngine.isSelfTestNotification(app, event)) continue
                     val pkg = event.packageName
-                    if (pkg != PKG_WECHAT && pkg != PKG_ALIPAY && pkg !in c.notificationExtraSources) continue
-                    if (!refreshHealth(app).permissionGranted) break
+                    val isUnlisted = pkg != PKG_WECHAT && pkg != PKG_ALIPAY && pkg !in c.notificationExtraSources
+                    if (!isUnlisted && !refreshHealth(app).permissionGranted) break
                     try {
                         val payload = NotificationContentExtractor.fromStatusBarNotification(event)
-                        val groupToken = event.notification.group?.let { "$pkg|$it" } ?: pkg
+                        val group = event.notification.group
                         val isGroupSummary = (event.notification.flags and android.app.Notification.FLAG_GROUP_SUMMARY) != 0
                         val hasSibling = when {
-                            replay -> groupToken in nonSummaryGroups
-                            isGroupSummary -> groupToken in liveNonSummaryGroups
-                            else -> false
+                            !isGroupSummary || group == null -> false
+                            replay -> "$pkg|$group" in nonSummaryGroups
+                            else -> "$pkg|$group" in liveNonSummaryGroups
                         }
                         val extracted = NotificationContentExtractor.extract(payload, hasSiblingNonSummary = hasSibling)
+                        if (isUnlisted) {
+                            val previewTitle = extracted.items.firstOrNull()?.title ?: payload.title.orEmpty()
+                            val previewBody = if (extracted.items.isNotEmpty()) {
+                                extracted.items.joinToString("\n") { it.body }
+                            } else {
+                                payload.bigText?.ifBlank { null } ?: payload.text.orEmpty()
+                            }
+                            val fallbackHit = extracted.items.any {
+                                NotificationPrefilter.looksLikeUnlistedBankOrSmsNotification(
+                                    PaymentNotification.normalizeTitle(it.title),
+                                    it.body
+                                )
+                            } || NotificationPrefilter.looksLikeUnlistedBankOrSmsNotification(
+                                PaymentNotification.normalizeTitle(previewTitle),
+                                previewBody
+                            )
+                            if (!fallbackHit) continue
+                            if (!refreshHealth(app).permissionGranted) break
+                            DiagnosticEngine.log(app, "BANK_FALLBACK", "命中非白名单银行/短信兜底：$pkg")
+                        }
                         if (extracted.groupSummarySkipped) {
                             recordDiagnostic(
                                 pkg, payload.title.orEmpty(), payload.text.orEmpty(),
@@ -543,7 +589,7 @@ class TxNotificationListenerService : NotificationListenerService() {
                 }
             }
 
-            if (!ListenerHealthMonitor.shouldPreemptRetries(trigger, retries?.isActive == true)) return
+            if (!ListenerHealthMonitor.shouldPreemptRetries(trigger, retries?.isActive == true, retryState.value)) return
 
             retries?.cancel()
             coldStartCheckJob?.cancel()
@@ -682,6 +728,11 @@ class TxNotificationListenerService : NotificationListenerService() {
                         if (snap.permissionGranted) {
                             ListenerWatchdog.syncSchedule(app)
                             if (current == null) {
+                                // 权限状态变更时取消旧休眠任务，立即发起新一轮 requestRebind
+                                if (retries?.isActive == true) {
+                                    retries?.cancel()
+                                    retries = null
+                                }
                                 recover(app, RecoveryTrigger.SYSTEM_EVENT, scanIfLive = true)
                             }
                         } else {
@@ -716,6 +767,143 @@ class TxNotificationListenerService : NotificationListenerService() {
             return ListenerHealthMonitor.isListenerPermissionGranted(context)
         }
 
+        internal data class GroupSiblingCandidate(
+            val packageName: String,
+            val group: String?,
+            val isGroupSummary: Boolean,
+            val title: String,
+            val body: String
+        )
+
+        /**
+         * 仅当非 summary 通知携带显式 group 且内容含金额/交易信号时，才视为同组支付兄弟通知，
+         * 防止微信普通聊天、支付宝蚂蚁森林等无关通知导致折叠的消费摘要被 GROUP_SUMMARY_SKIPPED 误丢弃。
+         */
+        internal fun findPaymentSiblingGroupKeys(candidates: List<GroupSiblingCandidate>): Set<String> {
+            val result = HashSet<String>()
+            for (c in candidates) {
+                if (c.isGroupSummary) continue
+                val group = c.group ?: continue
+                if (AnchoredAmountExtractor.hasMoneySignal("${c.title}\n${c.body}")) {
+                    result.add("${c.packageName}|$group")
+                }
+            }
+            return result
+        }
+
+        internal fun collectPaymentSiblingGroupTokens(notifications: Iterable<StatusBarNotification>): Set<String> {
+            val candidates = ArrayList<GroupSiblingCandidate>()
+            for (sbn in notifications) {
+                val n = sbn.notification ?: continue
+                val isSummary = (n.flags and android.app.Notification.FLAG_GROUP_SUMMARY) != 0
+                if (isSummary) continue
+                val group = n.group ?: continue
+                val payload = NotificationContentExtractor.fromStatusBarNotification(sbn)
+                val extracted = NotificationContentExtractor.extract(payload, hasSiblingNonSummary = false)
+                val combinedBody = buildString {
+                    append(payload.text.orEmpty())
+                    if (!payload.bigText.isNullOrBlank()) {
+                        append('\n')
+                        append(payload.bigText)
+                    }
+                    for (item in extracted.items) {
+                        append('\n')
+                        append(item.title)
+                        append('\n')
+                        append(item.body)
+                    }
+                }
+                candidates.add(
+                    GroupSiblingCandidate(
+                        packageName = sbn.packageName.orEmpty(),
+                        group = group,
+                        isGroupSummary = false,
+                        title = payload.title.orEmpty(),
+                        body = combinedBody
+                    )
+                )
+            }
+            return findPaymentSiblingGroupKeys(candidates)
+        }
+
+        /**
+         * 真实 Binder 探活：验证 activeNotifications 可访问且非 null。
+         * 若检测到僵尸连接或未绑定，立即清理陈旧状态并触发 WATCHDOG 恢复。
+         */
+        fun checkLivenessAndRecover(context: Context, reason: String = "probe"): Boolean {
+            val app = context.applicationContext
+            val snap = refreshHealth(app)
+            if (!snap.permissionGranted || !snap.componentEnabled) {
+                return false
+            }
+            val svc = current ?: boundInstance
+            if (svc != null) {
+                fun probeOnce(): Pair<Array<StatusBarNotification>?, Exception?> {
+                    return try {
+                        svc.activeNotifications to null
+                    } catch (e: Exception) {
+                        null to e
+                    }
+                }
+
+                var (probeSnapshot, probeErr) = probeOnce()
+                if (probeSnapshot == null) {
+                    val retried = probeOnce()
+                    probeSnapshot = retried.first
+                    probeErr = retried.second
+                }
+
+                if (probeSnapshot == null) {
+                    val errDetail = if (probeErr != null) {
+                        "${probeErr.javaClass.simpleName}: ${probeErr.message.orEmpty()}"
+                    } else {
+                        "null_activeNotifications"
+                    }
+                    val userErrMsg = if (probeErr != null) {
+                        "检测到僵尸连接（${probeErr.javaClass.simpleName}），正在恢复"
+                    } else {
+                        "检测到僵尸连接（空快照），正在恢复"
+                    }
+                    DiagnosticEngine.log(
+                        app,
+                        "NLS",
+                        "ZOMBIE_DETECTED reason=$reason err=$errDetail",
+                        DiagnosticSeverity.FAIL
+                    )
+                    val needRecover = synchronized(this) {
+                        if (current === svc || current == null) {
+                            current = null
+                            if (boundInstance === svc) boundInstance = null
+                            live.value = false
+                            lastErrorMsg = userErrMsg
+                            lastErrorCritical = true
+                            syncHealth(app)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (needRecover) {
+                        recover(app, RecoveryTrigger.WATCHDOG, scanIfLive = true)
+                        return false
+                    }
+                    return true
+                }
+                if (current == null) {
+                    markConnected(svc, triggerScan = false)
+                }
+                return true
+            }
+            DiagnosticEngine.log(
+                app,
+                "NLS",
+                "PROBE_DISCONNECTED reason=$reason triggering watchdog recovery",
+                DiagnosticSeverity.WARN
+            )
+            recover(app, RecoveryTrigger.WATCHDOG, scanIfLive = true)
+            return false
+        }
+
         fun probeActiveNotifications(context: Context): ActiveNotifSnapshot {
             val app = context.applicationContext
             val svc = current ?: boundInstance
@@ -745,26 +933,31 @@ class TxNotificationListenerService : NotificationListenerService() {
             val extraSources = mochiApp?.container?.notificationExtraSources.orEmpty()
             val parser = mochiApp?.container?.parser
             val nowMs = System.currentTimeMillis()
-            val nonSummaryGroups = snapshot
-                .filter { (it.notification.flags and android.app.Notification.FLAG_GROUP_SUMMARY) == 0 }
-                .map { sbn -> sbn.notification.group?.let { "${sbn.packageName}|$it" } ?: sbn.packageName }
-                .toSet()
+            val nonSummaryGroups = collectPaymentSiblingGroupTokens(snapshot.toList())
 
             val probedItems = mutableListOf<ActiveNotifProbeItem>()
             for (sbn in snapshot) {
                 if (DiagnosticEngine.isSelfTestNotification(app, sbn)) continue
                 val pkg = sbn.packageName.orEmpty()
-                if (pkg != PKG_WECHAT && pkg != PKG_ALIPAY && pkg !in extraSources) continue
+                val isKnownSource = pkg == PKG_WECHAT || pkg == PKG_ALIPAY || pkg in extraSources
                 val payload = NotificationContentExtractor.fromStatusBarNotification(sbn)
-                val groupToken = sbn.notification.group?.let { "$pkg|$it" } ?: pkg
-                val hasSibling = payload.isGroupSummary && groupToken in nonSummaryGroups
+                val group = sbn.notification.group
+                val hasSibling = payload.isGroupSummary && group != null && "$pkg|$group" in nonSummaryGroups
                 val extracted = NotificationContentExtractor.extract(payload, hasSiblingNonSummary = hasSibling)
+                val isFallbackMatch = !isKnownSource && extracted.items.any {
+                    NotificationPrefilter.looksLikeUnlistedBankOrSmsNotification(
+                        PaymentNotification.normalizeTitle(it.title),
+                        it.body
+                    )
+                }
+                if (!isKnownSource && !isFallbackMatch) continue
                 val titleRaw = extracted.items.firstOrNull()?.title ?: payload.title.orEmpty()
                 val bodyRaw = extracted.items.firstOrNull()?.body ?: payload.text.orEmpty()
+                val fallbackTag = if (!isKnownSource) "[非白名单兜底] " else ""
                 val summary = when {
                     extracted.groupSummarySkipped -> "分组摘要已跳过（存在同组子通知或纯计数摘要）"
                     extracted.items.isEmpty() -> "无正文内容（可能被系统/应用隐藏敏感内容）"
-                    parser == null -> "解析器未就绪（仅展示提取预览）"
+                    parser == null -> "${fallbackTag}解析器未就绪（仅展示提取预览）"
                     else -> {
                         val parts = extracted.items.mapIndexed { idx, item ->
                             val res = PaymentNotification.inspectAndBuild(
@@ -784,7 +977,7 @@ class TxNotificationListenerService : NotificationListenerService() {
                                 "${prefix}拦截[${res.reason?.name ?: "DROP"}]：${res.detail}"
                             }
                         }
-                        parts.joinToString("；")
+                        fallbackTag + parts.joinToString("；")
                     }
                 }
                 probedItems.add(

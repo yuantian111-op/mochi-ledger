@@ -20,6 +20,20 @@ object ClassifyEngine {
     private val regexCache = ConcurrentHashMap<String, Regex?>()
     private val invalidRegexSentinel = Regex("a^") // 永不匹配，用于标记编译失败的坏正则
 
+    private val GENERIC_MERCHANTS = setOf(
+        "财付通快捷", "财付通快捷支付", "财付通", "微信支付", "微信支付交易", "微信交易",
+        "支付宝交易", "支付宝", "银行卡交易", "银联", "云闪付", "微信/支付宝账单",
+        "商户消费", "快捷支付", "商户", "消费", "扣款", "银行"
+    )
+
+    /** 判断商户名是否为泛称（泛称不做按时段盲猜分类，也不参与跨单自学习） */
+    fun isGenericMerchant(merchant: String?): Boolean {
+        if (merchant.isNullOrBlank()) return true
+        val core = merchantCore(merchant).replace(" ", "")
+        if (core.isEmpty()) return true
+        return GENERIC_MERCHANTS.any { core.equals(it, ignoreCase = true) }
+    }
+
     /** 去括号门店后缀得到核心匹配词 */
     fun merchantCore(merchant: String): String {
         var s = merchant.trim()
@@ -107,7 +121,7 @@ object ClassifyEngine {
             TxType.EXCLUDED -> null
         }
 
-        if (type == TxType.EXPENSE) {
+        if (type == TxType.EXPENSE && !isGenericMerchant(merchant)) {
             if (dayOfWeek <= 5 && hour in 11..13) {
                 val food = validCats.firstOrNull { it.name == "餐饮" }
                 if (food != null) guessId = food.id
@@ -117,5 +131,135 @@ object ClassifyEngine {
             }
         }
         return ClassifyResult(guessId, "LOW", "PENDING", null)
+    }
+
+    /**
+     * 为分类快速选择/纠错弹窗推荐最可能的前 [limit] 个分类。
+     * 排序优先级：
+     * 1. 规则命中 / 商户名与分类名或历史规则局部相似；
+     * 2. recentCategoryIds 出现频次（用户近期常用）；
+     * 3. 时段轻度加权（饭点加餐饮/饮品，通勤加交通）；
+     * 4. 常用分类补齐（优先非「其他支出/其他收入」）。
+     */
+    fun suggestTopCategories(
+        merchant: String,
+        type: TxType,
+        occurredAt: Long,
+        categories: List<CategoryModel>,
+        rules: List<CategoryRuleModel>,
+        recentCategoryIds: List<Long> = emptyList(),
+        limit: Int = 3,
+        zone: ZoneId = ZoneId.of("Asia/Shanghai")
+    ): List<CategoryModel> {
+        if (type == TxType.EXCLUDED || limit <= 0) return emptyList()
+        val validCats = categories.filter { it.type == type && it.enabled }.distinctBy { it.id }
+        if (validCats.isEmpty()) return emptyList()
+        val catIds = validCats.map { it.id }.toSet()
+        val generic = isGenericMerchant(merchant)
+        val core = merchantCore(merchant).replace(" ", "")
+
+        val enabledRules = rules.filter { it.enabled && it.categoryId in catIds }.sortedWith(
+            compareByDescending<CategoryRuleModel> { it.priority }
+                .thenByDescending { it.source == "USER" }
+                .thenByDescending { it.hitCount }
+                .thenBy { it.id }
+        )
+
+        // 1) 命中权重（3 = 精准规则命中，2 = 分类名或规则词局部相似，0 = 无）
+        val matchTierMap = mutableMapOf<Long, Int>()
+        val matchPriorityMap = mutableMapOf<Long, Int>()
+        if (!generic && core.isNotEmpty()) {
+            for (r in enabledRules) {
+                if (matchRule(r, merchant)) {
+                    val prevTier = matchTierMap[r.categoryId] ?: 0
+                    val prio = r.priority * 10 + if (r.source == "USER") 5 else 0
+                    if (prevTier < 3 || prio > (matchPriorityMap[r.categoryId] ?: Int.MIN_VALUE)) {
+                        matchTierMap[r.categoryId] = 3
+                        matchPriorityMap[r.categoryId] = prio
+                    }
+                }
+            }
+            if (core.length >= 2) {
+                for (cat in validCats) {
+                    if ((matchTierMap[cat.id] ?: 0) >= 3) continue
+                    val catName = cat.name.trim()
+                    if (catName.length >= 2 && (core.contains(catName, ignoreCase = true) || catName.contains(core, ignoreCase = true))) {
+                        matchTierMap[cat.id] = 2
+                        matchPriorityMap[cat.id] = maxOf(matchPriorityMap[cat.id] ?: 0, 200)
+                    }
+                }
+                for (r in enabledRules) {
+                    if ((matchTierMap[r.categoryId] ?: 0) >= 3) continue
+                    val pat = r.pattern.trim()
+                    if (r.matchType != "REGEX" && pat.length >= 2 &&
+                        (pat.contains(core, ignoreCase = true) ||
+                            (pat.length >= 3 && hasCommonSubstring(core, pat, 2)))
+                    ) {
+                        val prev = matchTierMap[r.categoryId] ?: 0
+                        if (prev < 2) {
+                            matchTierMap[r.categoryId] = 2
+                            matchPriorityMap[r.categoryId] = maxOf(matchPriorityMap[r.categoryId] ?: 0, r.priority)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) 近期使用频次
+        val recentFreq = recentCategoryIds.filter { it in catIds }.groupingBy { it }.eachCount()
+
+        // 3) 时段轻度加权
+        val hour = Instant.ofEpochMilli(occurredAt).atZone(zone).hour
+        fun timeBonus(cat: CategoryModel): Int {
+            if (type != TxType.EXPENSE) return 0
+            return when (hour) {
+                in 11..13 -> when (cat.name) {
+                    "餐饮" -> 25
+                    "饮品" -> 15
+                    else -> 0
+                }
+                in 7..9 -> when (cat.name) {
+                    "交通" -> 25
+                    "餐饮" -> 15
+                    "饮品" -> 12
+                    else -> 0
+                }
+                in 17..19 -> when (cat.name) {
+                    "交通" -> 20
+                    "餐饮" -> 25
+                    "饮品" -> 10
+                    else -> 0
+                }
+                in 14..16 -> when (cat.name) {
+                    "饮品" -> 15
+                    else -> 0
+                }
+                else -> 0
+            }
+        }
+
+        fun isOther(cat: CategoryModel): Boolean =
+            cat.name == "其他支出" || cat.name == "其他收入" || cat.name == "其他"
+
+        return validCats.sortedWith(
+            compareByDescending<CategoryModel> { matchTierMap[it.id] ?: 0 }
+                .thenByDescending { matchPriorityMap[it.id] ?: 0 }
+                .thenByDescending { recentFreq[it.id] ?: 0 }
+                .thenByDescending { timeBonus(it) }
+                .thenBy { if (isOther(it)) 1 else 0 }
+                .thenBy { it.sortOrder }
+                .thenBy { it.id }
+        ).take(limit)
+    }
+
+    private fun hasCommonSubstring(a: String, b: String, minLen: Int): Boolean {
+        val la = a.lowercase()
+        val lb = b.lowercase()
+        if (la.length < minLen || lb.length < minLen) return false
+        for (i in 0..la.length - minLen) {
+            val sub = la.substring(i, i + minLen)
+            if (lb.contains(sub)) return true
+        }
+        return false
     }
 }

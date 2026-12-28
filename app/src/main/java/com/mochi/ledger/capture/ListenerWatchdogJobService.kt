@@ -11,6 +11,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -35,7 +36,10 @@ class ListenerWatchdogJobService : JobService() {
                     jobFinished(params, false)
                     return@launch
                 }
-                if (TxNotificationListenerService.connected.value) {
+                val alive = withContext(Dispatchers.IO) {
+                    TxNotificationListenerService.checkLivenessAndRecover(app, "watchdog_probe")
+                }
+                if (alive) {
                     ListenerWatchdog.cancelBurstRecovery(app)
                     finishHandled = true
                     jobFinished(params, false)

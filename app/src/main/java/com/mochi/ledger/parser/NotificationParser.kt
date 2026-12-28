@@ -70,12 +70,17 @@ object AnchoredAmountExtractor {
     private const val SEP = "[:：]?\\s*(?:已|共|为)?\\s*"
 
     private val MONEY_SIGNAL_RE = Regex(
-        "(?:[¥￥\\$]|RMB|CNY|USD|人民币)\\s*[0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?|[0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?\\s*元|金额[:：]?\\s*[0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?",
+        "(?:[¥￥\\$]|RMB|CNY|USD|人民币)\\s*[0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?" +
+            "|[0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?\\s*元" +
+            "|金额[:：]?\\s*[0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?" +
+            "|(?:实付|实扣|付款|支付|消费|支出|扣款|扣费|转出|收款|收钱|到账|退款|退回|提现|存入|进账|出账|支取|取款|汇出|扣划|代扣|贷记|借记|快捷支付|网上支付|网银支付|手机支付|扫码支付|转账|缴费|刷卡|代付|入账|转入|汇入)(?:成功|完成)?\\s*[:：]?\\s*(?:了|共|为)?\\s*(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,7})(?:\\.[0-9]{1,2})?(?![0-9%年月日时分秒天笔条次个张折位/:\\-])" +
+            "|(?:付款给|支付给|转账给)\\s*[^，。\\n:：]{1,24}?\\s*(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,7})(?:\\.[0-9]{1,2})?(?![0-9%年月日时分秒天笔条次个张折位/:\\-])" +
+            "|(?<![0-9A-Za-z])-\\s*[0-9]+(?:,[0-9]{3})*\\.[0-9]{2}(?![0-9])",
         RegexOption.IGNORE_CASE
     )
 
     private val INTERFERENCE_RE = Regex(
-        "(?:可用余额|账户余额|活期余额|当前余额|余额|剩余额度|可用额度|信用额度|原价|优惠金额|已优惠|优惠|立减|满减|抵扣|已省|节省|省了?|返现|赠送|最高|满)\\s*[:：]?\\s*(?:人民币|RMB|CNY|USD|[¥￥\\$])?\\s*$NUM_BODY\\s*(?:元)?",
+        "(?:交易后余额|卡内余额|账面余额|可取余额|剩余本金|可用余额|账户余额|活期余额|当前余额|余额|剩余额度|可用额度|信用额度|原价|优惠金额|已优惠|优惠|立减|满减|抵扣|已省|节省|省了?|返现|赠送|最高|满)\\s*[:：]?\\s*(?:人民币|RMB|CNY|USD|[¥￥\\$])?\\s*$NUM_BODY\\s*(?:元)?",
         RegexOption.IGNORE_CASE
     )
 
@@ -84,13 +89,14 @@ object AnchoredAmountExtractor {
     )
 
     private val TIER2_ANCHORS = listOf(
-        Regex("(?:退款金额|收款金额|付款金额|支付金额|扣款金额|交易金额|转账金额|消费金额|入账金额|出账金额|支出金额|金额)$SEP(?:$CURRENCY_PREFIX)?$NUM_BODY\\s*(?:元)?", RegexOption.IGNORE_CASE),
-        Regex("(?:退款|原路退回|退回|支付成功|付款成功|支付完成|支付了?|付款了?|转账了?|已支付|交易成功|扣款成功|扣费成功|已扣费|已扣款|实收|收款|到账|扣款|扣费|转出|消费|支出|收入|入账|汇入|转入|还款成功)$SEP(?:$CURRENCY_PREFIX)?$NUM_BODY\\s*(?:元)?", RegexOption.IGNORE_CASE)
+        Regex("(?:退款金额|收款金额|付款金额|支付金额|扣款金额|交易金额|转账金额|消费金额|入账金额|出账金额|支出金额|提现金额|金额)$SEP(?:$CURRENCY_PREFIX)?$NUM_BODY\\s*(?:元)?", RegexOption.IGNORE_CASE),
+        Regex("(?:退款|原路退回|退回|成功支付|成功付款|支付成功|付款成功|支付完成|花呗消费|花呗付款|刷卡消费|刷卡|消费了|支付了?|付款了?|转账了?|已付款|已支付|交易成功|扣款成功|扣费成功|已扣费|已扣款|实收|收款|到账|扣款|扣费|转出|消费|支出|收入|入账|汇入|转入|还款成功|提现|存入|进账|出账|支取|取款|汇出|扣划|代扣|贷记|借记|快捷支付|网上支付|网银支付|手机支付|扫码支付|转账|缴费|代付)$SEP(?:$CURRENCY_PREFIX)?$NUM_BODY\\s*(?:元)?", RegexOption.IGNORE_CASE)
     )
 
     private val TIER3_STRONG = listOf(
         Regex("$CURRENCY_PREFIX$NUM_BODY", RegexOption.IGNORE_CASE),
-        Regex("$NUM_BODY\\s*元")
+        Regex("$NUM_BODY\\s*元"),
+        Regex("(?<![0-9A-Za-z])-\\s*([0-9]+(?:,[0-9]{3})*\\.[0-9]{2})(?![0-9])")
     )
 
     fun hasMoneySignal(text: String): Boolean = MONEY_SIGNAL_RE.containsMatchIn(text)
@@ -233,6 +239,26 @@ class NotificationParser(
                     )
                 }
             }
+            val payTo = Regex(
+                "(?:付款给|支付给|转账给)\\s*([^，。\\n：:¥￥\\$]{1,30}?)\\s*[:：]?\\s*((?:[¥￥\\$]|RMB|CNY|USD|人民币)?\\s*[0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?\\s*元?)",
+                RegexOption.IGNORE_CASE
+            ).find(text)
+            if (payTo != null) {
+                val cents = AnchoredAmountExtractor.extract(payTo.groupValues[2], allowBareNumber = true)
+                if (cents != null) {
+                    return ParseResult.Ok(
+                        ParsedTx(
+                            kind = ParsedKind.EXPENSE,
+                            amountCents = cents,
+                            merchant = cleanMerchant(payTo.groupValues[1]),
+                            payMethod = extractGroup(text, "(?:支付方式|付款方式)[:：]?\\s*\\n?\\s*([^，。\\n]+)")?.let { cleanMerchant(it) },
+                            orderNo = extractOrderNo(text),
+                            occurredAt = occurredAt
+                        ),
+                        "directed_payment"
+                    )
+                }
+            }
             if (listOf("自动扣费成功", "自动续费成功", "已扣费", "扣费成功", "转账成功").any { it in text }) {
                 val cents = AnchoredAmountExtractor.extract(text)
                 if (cents != null) {
@@ -254,7 +280,10 @@ class NotificationParser(
                 "转账到账", "转账已收款", "已收款", "已领取红包", "收到红包", "[微信红包]",
                 "微信红包", "收钱到账", "二维码收款"
             )
-            if (incoming.any { text.contains(it) }) {
+            val explicitExpense = listOf(
+                "付款成功", "支付成功", "已付款", "已支付", "扣款成功", "成功付款", "成功支付"
+            )
+            if (incoming.any { text.contains(it) } && explicitExpense.none { text.contains(it) }) {
                 val cents = AnchoredAmountExtractor.extract(text)
                 if (cents != null) {
                     return ParseResult.Ok(
@@ -274,13 +303,13 @@ class NotificationParser(
 
         for (rule in rules) {
             if (rule.packageName != "*" && rule.packageName != pkgForRule) continue
-            if (rule.requiredAny.isNotEmpty() && rule.requiredAny.none { text.contains(it, ignoreCase = true) }) continue
-            if (rule.excludeAny.any { text.contains(it, ignoreCase = true) }) continue
+            if (rule.requiredAny.isNotEmpty() && rule.requiredAny.none { matchesCardSafeToken(text, it) }) continue
+            if (rule.excludeAny.any { matchesCardSafeToken(text, it) }) continue
 
             val amount = AnchoredAmountExtractor.extract(text, rule.amountRegex)
             if (amount == null || amount <= 0L) continue
 
-            val merchant = extractGroup(text, rule.merchantRegex)?.let { cleanMerchant(it) }
+            val merchant = extractMerchant(text, rule.merchantRegex)
                 ?: inferMerchantFromTitle(title)
             val payMethod = extractGroup(text, rule.payMethodRegex)?.let { cleanMerchant(it) }
             val orderNo = extractOrderNo(text)
@@ -298,15 +327,21 @@ class NotificationParser(
             )
         }
 
-        // 若命中内部流转词但规则未覆盖（如零钱通转入/余额宝转出/还款），仍交由 DedupEngine 标 EXCLUDED
+        // 若命中内部流转词但规则未覆盖（如零钱通转入/余额宝转出/提现/还款），仍交由 DedupEngine 标 EXCLUDED
         if (internalKeywords.isInternal(text)) {
             val amount = AnchoredAmountExtractor.extract(text)
             if (amount != null && amount > 0L) {
+                val payMethod = extractGroup(text, "(?:收款银行|到账银行卡|支付方式|付款方式)[:：]?\\s*\\n?\\s*([^\\n，。；]+)")?.let { cleanMerchant(it) }
+                    ?: extractGroup(text, "尾号\\s*[0-9]{3,6}")?.let { cleanMerchant(it) }
+                val orderNo = extractOrderNo(text)
+                val merchant = inferMerchantFromTitle(title) ?: inferInternalMerchant(text, pkgForRule)
                 return ParseResult.Ok(
                     ParsedTx(
                         kind = ParsedKind.EXPENSE,
                         amountCents = amount,
-                        merchant = inferMerchantFromTitle(title),
+                        merchant = merchant,
+                        payMethod = payMethod,
+                        orderNo = orderNo,
                         occurredAt = occurredAt
                     ),
                     "internal_fallback"
@@ -314,6 +349,69 @@ class NotificationParser(
             }
         }
         return ParseResult.Fail("NO_MATCHING_RULE")
+    }
+
+    private fun matchesCardSafeToken(text: String, token: String): Boolean {
+        return when (token) {
+            "借记" -> text.replace("借记卡", "").replace("借记账户", "").contains("借记", ignoreCase = true)
+            "贷记" -> text.replace("贷记卡", "").replace("贷记账户", "").contains("贷记", ignoreCase = true)
+            else -> text.contains(token, ignoreCase = true)
+        }
+    }
+
+    private fun inferInternalMerchant(text: String, pkgForRule: String): String? {
+        return when {
+            text.contains("信用卡还款") -> "信用卡还款"
+            text.contains("花呗还款") -> "花呗还款"
+            text.contains("白条还款") -> "白条还款"
+            text.contains("零钱提现") -> "零钱提现"
+            text.contains("银行卡提现") -> "银行卡提现"
+            text.contains("提现") -> if (pkgForRule == "com.tencent.mm") "零钱提现" else "银行卡提现"
+            text.contains("零钱通") -> "零钱通"
+            text.contains("余额宝") -> "余额宝"
+            text.contains("还款") -> "还款"
+            else -> null
+        }
+    }
+
+    private fun extractMerchant(text: String, pattern: String?): String? {
+        if (pattern.isNullOrBlank()) return null
+        val branches = splitTopLevelAlternation(pattern)
+        for (branch in branches) {
+            val candidate = extractGroup(text, branch)?.let { cleanMerchant(it) }
+            if (candidate != null) return candidate
+        }
+        return null
+    }
+
+    private fun splitTopLevelAlternation(pattern: String): List<String> {
+        val parts = mutableListOf<String>()
+        var start = 0
+        var depth = 0
+        var inCharClass = false
+        var escaped = false
+        for (i in pattern.indices) {
+            val ch = pattern[i]
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            when (ch) {
+                '\\' -> escaped = true
+                '[' -> inCharClass = true
+                ']' -> inCharClass = false
+                '(' -> if (!inCharClass) depth++
+                ')' -> if (!inCharClass && depth > 0) depth--
+                '|' -> if (!inCharClass && depth == 0) {
+                    val seg = pattern.substring(start, i)
+                    if (seg.isNotBlank()) parts.add(seg)
+                    start = i + 1
+                }
+            }
+        }
+        val tail = pattern.substring(start)
+        if (tail.isNotBlank()) parts.add(tail)
+        return parts
     }
 
     private fun extractGroup(text: String, pattern: String?): String? {
@@ -394,7 +492,7 @@ class NotificationParser(
         )
         private val REFUND_STRONG_WORDS = listOf("退款成功", "已退款", "退款到账", "原路退回", "退款 ¥", "退款￥", "退款金额")
         private val FIELD_LABELS = setOf("支付方式", "付款方式", "交易时间", "支付时间", "金额", "备注", "商户单号", "交易单号", "商户", "收款方")
-        val GENERIC_TITLES = setOf("微信支付", "支付宝", "服务通知", "支付凭证", "微信支付凭证", "收款到账", "交易提醒", "扣款通知", "动账通知", "微信", "公众号", "服务号")
+        val GENERIC_TITLES = setOf("微信支付", "支付宝", "服务通知", "支付凭证", "微信支付凭证", "收款到账", "交易提醒", "扣款通知", "动账通知", "微信", "公众号", "服务号", "异地")
 
         fun safeFind(pattern: String, text: String): MatchResult? {
             return try {

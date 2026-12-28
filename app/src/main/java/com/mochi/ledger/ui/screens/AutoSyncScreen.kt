@@ -1,5 +1,7 @@
 package com.mochi.ledger.ui.screens
 
+import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.provider.Settings
 import android.widget.Toast
@@ -41,6 +43,59 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+internal enum class DualEngineAction {
+    ENABLE_AND_OPEN_ACCESSIBILITY,
+    OPEN_ACCESSIBILITY_SETTINGS,
+    MANAGE_ACCESSIBILITY_SETTINGS
+}
+
+internal data class DualEnginePanelState(
+    val statusBadge: String,
+    val isRunning: Boolean,
+    val isPendingSystem: Boolean,
+    val primaryButtonLabel: String,
+    val primaryAction: DualEngineAction,
+    val secondaryButtonLabel: String?
+)
+
+internal object DualEnginePanelLogic {
+    fun resolve(auxComponentEnabled: Boolean, auxServiceEnabled: Boolean): DualEnginePanelState = when {
+        !auxComponentEnabled -> DualEnginePanelState(
+            statusBadge = "未启用（默认关闭）",
+            isRunning = false,
+            isPendingSystem = false,
+            primaryButtonLabel = "启用辅助组件并前往无障碍设置",
+            primaryAction = DualEngineAction.ENABLE_AND_OPEN_ACCESSIBILITY,
+            secondaryButtonLabel = null
+        )
+        !auxServiceEnabled -> DualEnginePanelState(
+            statusBadge = "待系统开启",
+            isRunning = false,
+            isPendingSystem = true,
+            primaryButtonLabel = "前往系统无障碍设置开启",
+            primaryAction = DualEngineAction.OPEN_ACCESSIBILITY_SETTINGS,
+            secondaryButtonLabel = "停用辅助组件"
+        )
+        else -> DualEnginePanelState(
+            statusBadge = "双引擎运行中",
+            isRunning = true,
+            isPendingSystem = false,
+            primaryButtonLabel = "管理无障碍设置",
+            primaryAction = DualEngineAction.MANAGE_ACCESSIBILITY_SETTINGS,
+            secondaryButtonLabel = "停用辅助组件"
+        )
+    }
+}
+
+private fun openAccessibilitySettings(context: Context) {
+    val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+    if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    val opened = runCatching { context.startActivity(intent) }.isSuccess
+    if (!opened) {
+        Toast.makeText(context, "无法打开无障碍设置，请前往系统设置手动开启", Toast.LENGTH_LONG).show()
+    }
+}
+
 @Composable
 fun AutoSyncScreen(
     vm: AppViewModel,
@@ -58,12 +113,20 @@ fun AutoSyncScreen(
     var detail by remember { mutableStateOf(false) }
     var importing by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
-    var auxiliary by remember { mutableStateOf(BillAccessibilityService.isServiceEnabled(context)) }
+    var auxComponentEnabled by remember { mutableStateOf(BillAccessibilityService.isComponentEnabled(context)) }
+    var auxServiceEnabled by remember { mutableStateOf(BillAccessibilityService.isServiceEnabled(context)) }
+    fun refreshAuxState() {
+        auxComponentEnabled = BillAccessibilityService.isComponentEnabled(context)
+        auxServiceEnabled = BillAccessibilityService.isServiceEnabled(context)
+    }
+    val dualEngineState = remember(auxComponentEnabled, auxServiceEnabled) {
+        DualEnginePanelLogic.resolve(auxComponentEnabled, auxServiceEnabled)
+    }
     val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     DisposableEffect(owner) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
-                auxiliary = BillAccessibilityService.isServiceEnabled(context)
+                refreshAuxState()
             }
         }
         owner.lifecycle.addObserver(observer)
@@ -126,6 +189,109 @@ fun AutoSyncScreen(
                         )
                     }
                     Text("诊断 ›", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = MintDeep)
+                }
+            }
+        }
+        item {
+            val badgeBg = when {
+                dualEngineState.isRunning -> MintSoft
+                dualEngineState.isPendingSystem -> AmberSoft
+                else -> Color(0xFFF2F4F7)
+            }
+            val badgeFg = when {
+                dualEngineState.isRunning -> MintDeep
+                dualEngineState.isPendingSystem -> AmberDeep
+                else -> InkSecondary
+            }
+            MochiCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "微信/支付宝支付页辅助",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = InkPrimary,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
+                        )
+                        Text(
+                            dualEngineState.statusBadge,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = badgeFg,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(badgeBg)
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFFF6FBF9))
+                            .border(1.dp, Color(0xFFD5EFE9), RoundedCornerShape(12.dp))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Text("• 银行与短信通知自动记录采样，动账实时入账", fontSize = 12.sp, color = InkPrimary, fontWeight = FontWeight.Medium)
+                        Text("• 微信/支付宝付款、提现与账单页辅助补全，自动去重", fontSize = 12.sp, color = InkPrimary, fontWeight = FontWeight.Medium)
+                        Text("• 纯本地离线识别零上传，绝不模拟点击或翻页", fontSize = 12.sp, color = MintDeep, fontWeight = FontWeight.SemiBold)
+                    }
+                    Text(
+                        "提示：请确认微信与支付宝系统通知已开启「显示消息详情」。",
+                        fontSize = 11.sp,
+                        color = InkSecondary
+                    )
+                    Button(
+                        onClick = {
+                            when (dualEngineState.primaryAction) {
+                                DualEngineAction.ENABLE_AND_OPEN_ACCESSIBILITY -> {
+                                    val enabled = BillAccessibilityService.setComponentEnabled(context, true)
+                                    refreshAuxState()
+                                    if (enabled) {
+                                        openAccessibilitySettings(context)
+                                    } else {
+                                        Toast.makeText(
+                                            context,
+                                            "启用辅助组件失败，请检查系统应用限制",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                }
+                                DualEngineAction.OPEN_ACCESSIBILITY_SETTINGS,
+                                DualEngineAction.MANAGE_ACCESSIBILITY_SETTINGS -> {
+                                    openAccessibilitySettings(context)
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = MintPrimary),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(dualEngineState.primaryButtonLabel, fontWeight = FontWeight.Bold)
+                    }
+                    val secondaryLabel = dualEngineState.secondaryButtonLabel
+                    if (secondaryLabel != null) {
+                        OutlinedButton(
+                            onClick = {
+                                val disabled = BillAccessibilityService.setComponentEnabled(context, false)
+                                refreshAuxState()
+                                Toast.makeText(
+                                    context,
+                                    if (disabled) "已停用支付页辅助组件" else "停用辅助组件失败，请稍后重试",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(secondaryLabel, color = InkSecondary, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
                 }
             }
         }
@@ -219,7 +385,7 @@ fun AutoSyncScreen(
             MochiCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("补记与对账", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                    Text("只读取你选择或分享的文件。账单先预览再导入；截图在本机识别，新建记录待确认。", fontSize = 12.sp, lineHeight = 18.sp, color = InkSecondary)
+                    Text("导入官方 CSV / ZIP 账单（先预览再去重），或在本机离线识别支付截图。", fontSize = 12.sp, lineHeight = 18.sp, color = InkSecondary)
                     OutlinedButton(onClick = { showImport = true }, modifier = Modifier.fillMaxWidth()) { Text("导入官方账单 · CSV / ZIP", color = MintDeep) }
                     OutlinedButton(onClick = { picker.launch("image/*") }, enabled = !importing, modifier = Modifier.fillMaxWidth()) { Text(if (importing) "本机识别中…" else "选择支付截图", color = MintDeep) }
                     if (message.isNotEmpty()) Text(message, color = InkSecondary, fontSize = 12.sp)
@@ -252,22 +418,11 @@ fun AutoSyncScreen(
                         }
                         HorizontalDivider(color = CardBorder)
                         Text(
-                            "支付页辅助（无障碍 · 默认已关闭）",
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = InkSecondary
-                        )
-                        Text(
-                            "当前版本默认关闭无障碍服务，以减少 Android 13–16 系统对「受限设置」的拦截风险。推荐优先使用通知记录采样 + 截图分享识别 + 官方账单导入。",
+                            "支付页辅助状态：${dualEngineState.statusBadge}（请在上方「微信/支付宝前台消费兜底」卡片中启停或跳转无障碍设置）",
                             fontSize = 11.5.sp,
                             lineHeight = 17.sp,
                             color = InkSecondary
                         )
-                        if (auxiliary) {
-                            TextButton(onClick = { runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } }) {
-                                Text("当前已开启无障碍 · 前往系统设置管理", color = InkSecondary, fontSize = 11.5.sp)
-                            }
-                        }
                     }
                 }
             }

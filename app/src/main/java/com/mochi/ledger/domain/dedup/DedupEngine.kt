@@ -136,7 +136,7 @@ object DedupEngine {
         // 5. L4 交易性质定性
         val searchText = "${input.rawTitle} ${input.rawContent} ${parsed.merchant.orEmpty()}"
         val isInternal = input.csvIsInternal || (input.preParsed == null && ctx.internalKeywords.isInternal(searchText)) ||
-            (input.preParsed != null && ctx.internalKeywords.isInternal("${parsed.merchant.orEmpty()} ${input.noteSuffix()}"))
+            (input.preParsed != null && ctx.internalKeywords.isInternal("${input.rawTitle} ${parsed.merchant.orEmpty()} ${input.noteSuffix()}"))
 
         val defaultChannel = input.sourceType.mainChannel()
         val merchant = normalizeDisplayMerchant(parsed.merchant, defaultChannel)
@@ -360,7 +360,8 @@ object DedupEngine {
                 !(newTx.isRefundOffset && c.refundOfTxId != newTx.refundOfTxId) &&
                 abs(c.occurredAt - newTx.occurredAt) <= (if (c.mergedSourceTypes.any { it.isCsv }) CSV_MERGE_WINDOW_MS else window) &&
                 isSourceComplementary(c, src) &&
-                (merchantCompatible(c.merchant, newTx.merchant) ||
+                ((c.type == TxType.EXCLUDED && newTx.type == TxType.EXCLUDED) ||
+                    merchantCompatible(c.merchant, newTx.merchant) ||
                     (src.isCsv && c.userEdited && c.orderNo == null &&
                         c.channel == src.mainChannel() &&
                         abs(c.occurredAt - newTx.occurredAt) <= RT_MERGE_WINDOW_MS))
@@ -403,12 +404,16 @@ object DedupEngine {
                 cHasPlatform || cIsBankOnly
             }
             SourceType.SCREEN_WECHAT, SourceType.SCREEN_ALIPAY -> {
-                // 屏幕抓历史账单：只补到「同平台实时通知已记且无单号」的记录上，绝不与另一屏幕记录、另一平台或银行短信互并
+                // 允许补到「同平台实时通知已记且无单号」的记录上，也允许与「纯银行短信」记录双向合并（含提现等内部互转）
                 val expectedNotif = if (src == SourceType.SCREEN_WECHAT) SourceType.WECHAT_NOTIF else SourceType.ALIPAY_NOTIF
-                c.channel == src.mainChannel() &&
+                val samePlatformNotif = c.channel == src.mainChannel() &&
                     already.contains(expectedNotif) &&
                     !already.any { it.isScreen } &&
                     c.orderNo == null
+                val bankSmsOnly = c.channel == Channel.BANK &&
+                    already.contains(SourceType.BANK_SMS) &&
+                    !already.any { it.isScreen }
+                samePlatformNotif || bankSmsOnly
             }
             SourceType.MANUAL -> false
         }

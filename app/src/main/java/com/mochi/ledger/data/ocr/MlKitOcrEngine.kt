@@ -16,6 +16,65 @@ import kotlin.coroutines.resume
 object MlKitOcrEngine {
     const val DEFAULT_MAX_DIM = 2048
 
+    private val OCR_FINANCE_REPLACEMENTS = listOf(
+        "余颜" to "余额",
+        "余频" to "余额",
+        "余類" to "余额",
+        "余颕" to "余额",
+        "余領" to "余额",
+        "零线" to "零钱",
+        "提現" to "提现",
+        "実付" to "实付"
+    )
+
+    /** 修正金融界面高频 OCR 错字（如细体「余额」被误识为「余颜」等） */
+    fun normalizeOcrFinanceText(raw: String): String {
+        if (raw.isEmpty()) return raw
+        var out = raw
+        for ((bad, good) in OCR_FINANCE_REPLACEMENTS) {
+            if (out.contains(bad)) {
+                out = out.replace(bad, good)
+            }
+        }
+        return out
+    }
+
+    /** 8×8 差分灰度指纹（dHash，缩至 9×8 逐行比较相邻像素亮度，耗时 <1ms，零内存残留） */
+    fun computeFrameSignature(bitmap: Bitmap): Long {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return 0L
+        var scaled: Bitmap? = null
+        return try {
+            scaled = Bitmap.createScaledBitmap(bitmap, 9, 8, true)
+            val pixels = IntArray(9 * 8)
+            scaled.getPixels(pixels, 0, 9, 0, 0, 9, 8)
+            var hash = 0L
+            for (y in 0 until 8) {
+                val rowOffset = y * 9
+                for (x in 0 until 8) {
+                    val c1 = pixels[rowOffset + x]
+                    val c2 = pixels[rowOffset + x + 1]
+                    val l1 = (((c1 shr 16) and 0xFF) * 77 + ((c1 shr 8) and 0xFF) * 150 + (c1 and 0xFF) * 29) shr 8
+                    val l2 = (((c2 shr 16) and 0xFF) * 77 + ((c2 shr 8) and 0xFF) * 150 + (c2 and 0xFF) * 29) shr 8
+                    if (l1 > l2) {
+                        hash = hash or (1L shl (y * 8 + x))
+                    }
+                }
+            }
+            hash
+        } catch (_: Throwable) {
+            0L
+        } finally {
+            if (scaled != null && scaled !== bitmap) {
+                try {
+                    if (!scaled.isRecycled) scaled.recycle()
+                } catch (_: Exception) { }
+            }
+        }
+    }
+
+    /** 64-bit 指纹汉明距离 */
+    fun hammingDistance(a: Long, b: Long): Int = java.lang.Long.bitCount(a xor b)
+
     private val recognizer by lazy {
         TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
     }
@@ -72,6 +131,49 @@ object MlKitOcrEngine {
     }
 
     /**
+     * 将 AccessibilityService.takeScreenshot 返回的 HARDWARE Bitmap 安全拷贝为软件 ARGB_8888 Bitmap 并按长边等比缩放。
+     * 若原图本身已为非 HARDWARE Bitmap 同样兼容；返回的新 Bitmap 由调用方负责在 finally 中 recycle。
+     */
+    fun copyAndScaleBitmap(source: Bitmap, maxDim: Int = 1600): Bitmap? {
+        var soft: Bitmap? = null
+        var returned: Bitmap? = null
+        return try {
+            if (source.isRecycled || source.width <= 0 || source.height <= 0) return null
+            soft = source.copy(Bitmap.Config.ARGB_8888, false) ?: return null
+            val curMax = maxOf(soft.width, soft.height)
+            returned = if (maxDim > 0 && curMax > maxDim) {
+                val scale = maxDim.toFloat() / curMax.toFloat()
+                val targetW = (soft.width * scale).toInt().coerceAtLeast(1)
+                val targetH = (soft.height * scale).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(soft, targetW, targetH, true)
+            } else {
+                soft
+            }
+            returned
+        } catch (_: Throwable) {
+            returned?.let {
+                if (it !== soft) {
+                    try {
+                        if (!it.isRecycled) it.recycle()
+                    } catch (_: Exception) { }
+                }
+            }
+            soft?.let {
+                try {
+                    if (!it.isRecycled) it.recycle()
+                } catch (_: Exception) { }
+            }
+            null
+        } finally {
+            if (soft != null && returned != null && returned !== soft) {
+                try {
+                    if (!soft.isRecycled) soft.recycle()
+                } catch (_: Exception) { }
+            }
+        }
+    }
+
+    /**
      * 按视觉行序重排文本节点：基于 boundingBox top/centerY 分行，行内按 left 升序排列，
      * 避免账单详情页左右两栏（如「付款方式   零钱」「支付时间   2026-...」）被默认块序拆散。
      */
@@ -112,7 +214,7 @@ object MlKitOcrEngine {
                     for (block in result.textBlocks) {
                         for (line in block.lines) {
                             val box = line.boundingBox ?: continue
-                            val raw = line.text.trim()
+                            val raw = normalizeOcrFinanceText(line.text.trim())
                             if (raw.isEmpty()) continue
                             val parts = raw.split(Regex("\\s+")).filter { it.isNotEmpty() }
                             if (parts.size <= 1) {

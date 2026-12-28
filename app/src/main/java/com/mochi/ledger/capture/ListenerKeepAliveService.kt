@@ -1,8 +1,10 @@
 package com.mochi.ledger.capture
 
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -28,6 +30,7 @@ class ListenerKeepAliveService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var observeJob: Job? = null
     private var lastPostedConnected: Boolean? = null
+    private var userPresentReceiver: BroadcastReceiver? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -39,6 +42,7 @@ class ListenerKeepAliveService : Service() {
         }
         running.value = true
         ensureObserving()
+        ensureUserPresentReceiver()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -50,6 +54,7 @@ class ListenerKeepAliveService : Service() {
         }
         running.value = true
         ensureObserving()
+        ensureUserPresentReceiver()
         return START_STICKY
     }
 
@@ -62,6 +67,10 @@ class ListenerKeepAliveService : Service() {
     }
 
     override fun onDestroy() {
+        userPresentReceiver?.let { receiver ->
+            runCatching { unregisterReceiver(receiver) }
+        }
+        userPresentReceiver = null
         observeJob?.cancel()
         observeJob = null
         serviceScope.cancel()
@@ -70,6 +79,32 @@ class ListenerKeepAliveService : Service() {
             ListenerWatchdog.scheduleBurstRecovery(applicationContext, "keepalive_destroyed")
         }
         super.onDestroy()
+    }
+
+    private fun ensureUserPresentReceiver() {
+        if (userPresentReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != Intent.ACTION_USER_PRESENT) return
+                val now = System.currentTimeMillis()
+                if (!shouldRunUserPresentProbe(lastUserPresentProbeAtMs, now)) return
+                lastUserPresentProbeAtMs = now
+                serviceScope.launch(Dispatchers.IO) {
+                    TxNotificationListenerService.checkLivenessAndRecover(applicationContext, "user_present")
+                }
+            }
+        }
+        val ok = runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                receiver,
+                IntentFilter(Intent.ACTION_USER_PRESENT),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        }.isSuccess
+        if (ok) {
+            userPresentReceiver = receiver
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -117,10 +152,23 @@ class ListenerKeepAliveService : Service() {
     }
 
     companion object {
+        const val USER_PRESENT_THROTTLE_MS = 30_000L
         const val FGS_FAIL_COOLDOWN_MS = 5L * 60_000L
         private const val KEY_LAST_FGS_FAIL_AT = "last_fgs_fail_at"
         private const val KEY_FGS_BLOCKED_COUNT = "fgs_blocked_count"
         private val blockedLock = Any()
+        @Volatile private var lastUserPresentProbeAtMs: Long = 0L
+
+        fun shouldRunUserPresentProbe(
+            lastAtMs: Long,
+            nowMs: Long,
+            throttleMs: Long = USER_PRESENT_THROTTLE_MS
+        ): Boolean {
+            if (lastAtMs <= 0L) return true
+            val elapsed = nowMs - lastAtMs
+            if (elapsed < 0L) return false
+            return elapsed >= throttleMs
+        }
 
         private val running = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = running.asStateFlow()
