@@ -62,6 +62,11 @@ object ScreenBillParser {
         "余额", "可用余额", "可用余额(元)", "可用余额（元）",
         "余额(元)", "余额（元）", "总资产", "零钱", "我的零钱", "账户余额", "零钱余额"
     )
+    private val NON_TX_LIST_NOISE_KEYWORDS = listOf(
+        "加入购物车", "立即购买", "去结算", "提交订单", "选规格", "月售", "起送", "配送费",
+        "待付款", "等待买家付款", "七日年化", "单位净值", "涨跌幅", "发弹幕",
+        "本月净支出", "Mochi 记账", "自动记账故障诊断"
+    )
     private fun cleanCandidateMerchant(raw: String): String =
         raw.trim().trim('|', '@', '·', '•', '：', ':', ' ', '\t')
 
@@ -72,7 +77,8 @@ object ScreenBillParser {
         return cleaned.startsWith("可用余额") ||
             cleaned.startsWith("账户余额") ||
             cleaned.startsWith("零钱余额") ||
-            cleaned == "总资产"
+            cleaned == "总资产" ||
+            NON_TX_LIST_NOISE_KEYWORDS.any { raw.contains(it) }
     }
     private val TYPE_TAGS = setOf(
         "商户消费", "扫二维码付款", "二维码收款", "微信红包", "红包", "转账", "群收款", "AA收款",
@@ -90,7 +96,8 @@ object ScreenBillParser {
         nodes: List<ScreenTextNode>,
         channel: String, // "WECHAT" / "ALIPAY"
         refTimeMs: Long,
-        screenWidth: Int = 1080
+        screenWidth: Int = 1080,
+        requireTimestamp: Boolean = false
     ): List<ScreenBillItem> {
         val cleaned = nodes.mapNotNull { n ->
             val t = n.text.trim()
@@ -200,6 +207,7 @@ object ScreenBillParser {
             // 时间解析：优先条目自身的完整时间，其次分组头日期 + 条目 HH:mm，再退通用相对日期
             val dateStr = extractDateText(texts)
             val headerDate = findNearestGroupDate(cleaned, anchor.top)
+            if (requireTimestamp && !hasExplicitTimestamp(texts, dateStr, headerDate)) continue
             val occurredAt = resolveTime(texts, dateStr, headerDate, refTimeMs)
 
             val amountCents = AnchoredAmountExtractor.extract(amtText)
@@ -387,6 +395,14 @@ object ScreenBillParser {
             }
         }
         return null
+    }
+
+    private fun hasExplicitTimestamp(texts: List<String>, ownDateText: String?, headerDate: String?): Boolean {
+        if (!ownDateText.isNullOrBlank() || !headerDate.isNullOrBlank()) return true
+        val joined = texts.joinToString(" ")
+        return Regex("(?<![0-9:])(\\d{1,2}):(\\d{2})(?![0-9:])").containsMatchIn(joined) ||
+            Regex("\\d{4}\\s*[年\\-/]\\s*\\d{1,2}\\s*[月\\-/]\\s*\\d{1,2}").containsMatchIn(joined) ||
+            Regex("\\d{1,2}\\s*月\\s*\\d{1,2}\\s*日").containsMatchIn(joined)
     }
 
     private fun resolveTime(texts: List<String>, ownDateText: String?, headerDate: String?, refMs: Long): Long {

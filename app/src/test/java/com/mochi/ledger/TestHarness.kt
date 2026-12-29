@@ -105,6 +105,22 @@ object TestHarness {
                 .groupBy { it.refundOfTxId!! }
                 .mapValues { (_, list) -> list.sumOf { it.amountCents } }
 
+            val linkedRaw = rawEvents.mapNotNull { e -> e.linkedTxId?.let { it to e } }.groupBy({ it.first }, { it.second })
+            val pkgByTxId = linkedRaw.mapValues { (_, list) ->
+                list.map { it.packageName }.filter { it.isNotBlank() }.toSet()
+            }
+            val hintByTxId = buildMap<Long, Channel?> {
+                for (tx in txs) {
+                    val bankText = linkedRaw[tx.id]
+                        ?.filter { it.sourceType == SourceType.BANK_SMS }
+                        ?.joinToString(" ") { "${it.rawTitle} ${it.rawContent}" }
+                        .orEmpty()
+                    val hint = DedupEngine.detectBankPlatformHint(bankText)
+                        ?: if (tx.channel == Channel.BANK) DedupEngine.detectBankPlatformHint(tx.merchant) else null
+                    if (hint != null) put(tx.id, hint)
+                }
+            }
+
             val ctx = DedupContext(
                 candidates = txs.toList(),
                 existingByOrderNo = txs.filter { it.orderNo != null }.associateBy { it.orderNo!! },
@@ -121,7 +137,9 @@ object TestHarness {
                 salaryEnabled = salaryEnabled,
                 salaryAutoDetect = true,
                 salaryKeywords = salaryKeywords,
-                salaryMinCents = salaryMinCents
+                salaryMinCents = salaryMinCents,
+                candidatePackagesByTxId = pkgByTxId,
+                candidatePlatformHintsByTxId = hintByTxId
             )
 
             val result = DedupEngine.evaluate(input, ctx, parser)

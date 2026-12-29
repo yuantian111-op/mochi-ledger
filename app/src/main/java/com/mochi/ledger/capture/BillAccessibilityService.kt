@@ -14,6 +14,7 @@ import android.provider.Settings
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import androidx.annotation.RequiresApi
 import com.mochi.ledger.CrashLogger
 import com.mochi.ledger.MochiApp
@@ -33,6 +34,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -68,6 +70,7 @@ class BillAccessibilityService : AccessibilityService() {
     @Volatile private var lastEventAtMs: Long = 0L
     @Volatile private var lastEventClassName: String = ""
     @Volatile private var lastWindowStateClassName: String = ""
+    @Volatile private var lastWindowChangedAtMs: Long = 0L
     @Volatile private var lastEventTextPreview: String = ""
     @Volatile private var lastEventTextAtMs: Long = 0L
     @Volatile private var lastSourceNodes: Pair<String, List<ScreenTextNode>>? = null
@@ -117,12 +120,19 @@ class BillAccessibilityService : AccessibilityService() {
             isRealWindowClass(cls)
         ) {
             lastWindowStateClassName = cls
+            lastWindowChangedAtMs = now
             DiagnosticEngine.recordAccessibilityWindowState(pkg, cls)
             consecutiveOcrMissCount.set(0)
             capturedOnCurrentWindow.set(false)
             windowScrolledSinceOcr.set(false)
             lastOcrFrameSignature = null
             lastOcrFrameWindowClass = cls
+        } else if (safeEvent.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+            lastWindowChangedAtMs = now
+            consecutiveOcrMissCount.set(0)
+            capturedOnCurrentWindow.set(false)
+            windowScrolledSinceOcr.set(false)
+            lastOcrFrameSignature = null
         } else if (safeEvent.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
             consecutiveOcrMissCount.set(0)
             capturedOnCurrentWindow.set(false)
@@ -241,20 +251,14 @@ class BillAccessibilityService : AccessibilityService() {
                             return
                         }
                         is PageAutoResult.BillListItems -> {
-                            val candidates = res.items.filter { !it.skip }
-                            if (candidates.isEmpty()) return
                             matched = true
-                            consecutiveOcrMissCount.set(0)
                             autoHandler.removeCallbacks(trailingCheckRunnable)
-                            val fresh = candidates.filter { item ->
-                                val effectiveOrderNo = item.realOrderNo ?: item.pseudoOrderNo
-                                val key = "$pkg|BILL_LIST|${item.merchant}|${item.amountCents}|$effectiveOrderNo"
-                                markIfFresh(key, now)
-                            }
-                            if (fresh.isEmpty()) return
-                            autoScope.launch {
-                                ingestBillListSilent(pkg, nodes.size, fresh)
-                            }
+                            DiagnosticEngine.log(
+                                applicationContext,
+                                "A11Y",
+                                "SKIP_AUTO_BILL_LIST pkg=$pkg count=${res.items.size}",
+                                DiagnosticSeverity.WARN
+                            )
                             return
                         }
                         PageAutoResult.None -> Unit
@@ -287,7 +291,6 @@ class BillAccessibilityService : AccessibilityService() {
             val prevOcrAt = lastOcrFallbackAtMs.get()
             if (
                 fallbackPkg != null &&
-                !capturedOnCurrentWindow.get() &&
                 shouldTriggerOcrFallback(
                     sdkInt = Build.VERSION.SDK_INT,
                     pkg = fallbackPkg,
@@ -295,7 +298,8 @@ class BillAccessibilityService : AccessibilityService() {
                     a11yNodeCount = maxNodeCount,
                     lastOcrAtMs = prevOcrAt,
                     nowMs = now,
-                    consecutiveMissCount = consecutiveOcrMissCount.get()
+                    consecutiveMissCount = consecutiveOcrMissCount.get(),
+                    capturedOnCurrentWindow = capturedOnCurrentWindow.get()
                 ) &&
                 lastOcrFallbackAtMs.compareAndSet(prevOcrAt, now)
             ) {
@@ -450,6 +454,8 @@ class BillAccessibilityService : AccessibilityService() {
         if (!liveConnected.value) return false
         val now = System.currentTimeMillis()
         if (lastEventPkg != targetPkg || now - lastEventAtMs > SCREENSHOT_EVENT_FRESH_MS) return false
+
+        var activePkg: String? = null
         val activeRoot = try {
             rootInActiveWindow
         } catch (_: Exception) {
@@ -457,14 +463,50 @@ class BillAccessibilityService : AccessibilityService() {
         }
         if (activeRoot != null) {
             try {
-                val activePkg = activeRoot.packageName?.toString().orEmpty()
-                if (activePkg == applicationContext.packageName) return false
+                activePkg = activeRoot.packageName?.toString()
             } catch (_: Exception) {
             } finally {
                 recycleCompat(activeRoot)
             }
         }
-        return true
+
+        val activeAppPkgs = mutableListOf<String>()
+        val windowList = try {
+            windows
+        } catch (_: Exception) {
+            null
+        }
+        if (!windowList.isNullOrEmpty()) {
+            for (win in windowList) {
+                val isActiveApp = try {
+                    win.type == AccessibilityWindowInfo.TYPE_APPLICATION && (win.isActive || win.isFocused)
+                } catch (_: Exception) {
+                    false
+                }
+                if (!isActiveApp) continue
+                val root = try {
+                    win.root
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+                try {
+                    val pkg = root.packageName?.toString().orEmpty()
+                    if (pkg.isNotBlank()) {
+                        activeAppPkgs.add(pkg)
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    recycleCompat(root)
+                }
+            }
+        }
+
+        if (activePkg == applicationContext.packageName) return false
+        return AccessibilityCapturePolicy.isForegroundStrictlyTarget(
+            targetPkg = targetPkg,
+            activeWindowPkg = activePkg,
+            activeAppWindowPkgs = activeAppPkgs
+        )
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
@@ -510,7 +552,11 @@ class BillAccessibilityService : AccessibilityService() {
         if (!ocrMutex.tryLock()) return
         try {
             if (!isSafeToScreenshot(pkg)) return
-            if (capturedOnCurrentWindow.get()) return
+            val elapsedSinceWindowChange = System.currentTimeMillis() - lastWindowChangedAtMs
+            if (lastWindowChangedAtMs > 0L && elapsedSinceWindowChange in 0 until WINDOW_TRANSITION_SETTLE_MS) {
+                delay(WINDOW_TRANSITION_SETTLE_MS - elapsedSinceWindowChange)
+                if (!isSafeToScreenshot(pkg)) return
+            }
             val captureAt = System.currentTimeMillis()
             lastOcrFallbackAtMs.set(captureAt)
 
@@ -540,6 +586,19 @@ class BillAccessibilityService : AccessibilityService() {
             }
 
             val success = captureResult as ScreenshotCaptureResult.Success
+            if (!isSafeToScreenshot(pkg)) {
+                try {
+                    success.result.hardwareBuffer.close()
+                } catch (_: Exception) { }
+                DiagnosticEngine.recordAccessibilityOcrFallback(
+                    packageName = pkg,
+                    status = "SKIP_FOREGROUND_CHANGED",
+                    nodeCount = 0,
+                    samplePreview = "",
+                    succeeded = false
+                )
+                return
+            }
             val hwBuffer = success.result.hardwareBuffer
             val colorSpace = success.result.colorSpace
             var hwBmp: Bitmap? = null
@@ -609,6 +668,8 @@ class BillAccessibilityService : AccessibilityService() {
                 )
                 return
             }
+            capturedOnCurrentWindow.set(false)
+            consecutiveOcrMissCount.set(0)
             lastOcrFrameSignature = curSig
             lastOcrFrameWindowClass = windowClass
 
@@ -627,6 +688,18 @@ class BillAccessibilityService : AccessibilityService() {
                 .joinToString(" ")
             val now = System.currentTimeMillis()
             val channel = if (pkg == PKG_WECHAT) "WECHAT" else "ALIPAY"
+            val joinedOcr = ocrNodes.joinToString("\n") { it.text.trim() }
+            if (!PaymentPageParser.isChannelConsistentWithOcrText(channel, joinedOcr)) {
+                consecutiveOcrMissCount.incrementAndGet()
+                DiagnosticEngine.recordAccessibilityOcrFallback(
+                    packageName = pkg,
+                    status = "SKIP_CHANNEL_MISMATCH",
+                    nodeCount = ocrNodes.size,
+                    samplePreview = preview,
+                    succeeded = false
+                )
+                return
+            }
             when (val res = PaymentPageParser.parse(ocrNodes, channel, now, ocrWidth)) {
                 is PageAutoResult.PaymentSuccess -> {
                     consecutiveOcrMissCount.set(0)
@@ -646,33 +719,19 @@ class BillAccessibilityService : AccessibilityService() {
                     )
                 }
                 is PageAutoResult.BillListItems -> {
-                    val candidates = res.items.filter { !it.skip }
-                    if (candidates.isEmpty()) {
-                        consecutiveOcrMissCount.incrementAndGet()
-                        DiagnosticEngine.recordAccessibilityOcrFallback(
-                            packageName = pkg,
-                            status = "NO_MATCH",
-                            nodeCount = ocrNodes.size,
-                            samplePreview = preview,
-                            succeeded = false
-                        )
-                        return
-                    }
-                    consecutiveOcrMissCount.set(0)
-                    val fresh = candidates.filter { item ->
-                        val effectiveOrderNo = item.realOrderNo ?: item.pseudoOrderNo
-                        val key = "$pkg|BILL_LIST|${item.merchant}|${item.amountCents}|$effectiveOrderNo"
-                        markIfFresh(key, now)
-                    }
-                    if (fresh.isNotEmpty()) {
-                        ingestBillListSilent(pkg, ocrNodes.size, fresh)
-                    }
+                    consecutiveOcrMissCount.incrementAndGet()
+                    DiagnosticEngine.log(
+                        applicationContext,
+                        "A11Y_OCR",
+                        "SKIP_AUTO_BILL_LIST pkg=$pkg count=${res.items.size}",
+                        DiagnosticSeverity.WARN
+                    )
                     DiagnosticEngine.recordAccessibilityOcrFallback(
                         packageName = pkg,
-                        status = "HIT:BILL_LIST",
+                        status = "SKIP_BILL_LIST",
                         nodeCount = ocrNodes.size,
                         samplePreview = preview,
-                        succeeded = true
+                        succeeded = false
                     )
                 }
                 PageAutoResult.None -> {
@@ -770,51 +829,6 @@ class BillAccessibilityService : AccessibilityService() {
         }
     }
 
-    private suspend fun ingestBillListSilent(pkg: String, nodeCount: Int, items: List<ScreenBillItem>) {
-        try {
-            val repo = (application as MochiApp).container.repo
-            repo.ensureSeedData()
-            val src = if (pkg == PKG_WECHAT) SourceType.SCREEN_WECHAT else SourceType.SCREEN_ALIPAY
-            var newCount = 0
-            var mergeCount = 0
-            for (item in items) {
-                val effectiveOrderNo = item.realOrderNo ?: item.pseudoOrderNo
-                val pre = ParsedTx(item.kind, item.amountCents, item.merchant, item.payMethod, effectiveOrderNo, item.occurredAt)
-                val result = repo.ingest(
-                    IngestInput(
-                        sourceType = src,
-                        packageName = pkg,
-                        notifKey = null,
-                        rawTitle = item.merchant,
-                        rawContent = item.rawSummary,
-                        capturedAt = System.currentTimeMillis(),
-                        postTime = item.occurredAt,
-                        preParsed = pre,
-                        csvOrderNo = effectiveOrderNo
-                    ),
-                    batchSilent = true
-                )
-                when (result.decision) {
-                    "NEW" -> newCount++
-                    "MERGE" -> mergeCount++
-                    else -> Unit
-                }
-            }
-            DiagnosticEngine.recordAccessibilityEvent(
-                packageName = pkg,
-                nodeCount = nodeCount,
-                pageType = "BILL_LIST",
-                outcome = "NEW=$newCount MERGE=$mergeCount",
-                summaryPreview = "顺路补漏 ${items.size} 笔：${items.firstOrNull()?.merchant.orEmpty()}",
-                context = applicationContext
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            CrashLogger.logBackgroundException(applicationContext, "BillAccessibilityService.ingestBillList", e)
-        }
-    }
-
     override fun onInterrupt() { }
 
     @Suppress("DEPRECATION")
@@ -879,8 +893,10 @@ class BillAccessibilityService : AccessibilityService() {
         private const val OCR_MAX_DIM = 1600
         private const val OCR_MIN_INTERVAL_MS = AccessibilityCapturePolicy.OCR_MIN_INTERVAL_MS
         private const val OCR_MAX_CONSECUTIVE_MISSES = AccessibilityCapturePolicy.OCR_MAX_CONSECUTIVE_MISSES
+        private const val OCR_SAME_WINDOW_REPROBE_MS = AccessibilityCapturePolicy.OCR_SAME_WINDOW_REPROBE_MS
         private const val OCR_SCREENSHOT_TIMEOUT_MS = 4_000L
-        private const val SCREENSHOT_EVENT_FRESH_MS = 3_000L
+        private const val SCREENSHOT_EVENT_FRESH_MS = 1_500L
+        private const val WINDOW_TRANSITION_SETTLE_MS = 550L
 
         val liveConnected = MutableStateFlow(false)
 
@@ -902,7 +918,9 @@ class BillAccessibilityService : AccessibilityService() {
             nowMs: Long,
             consecutiveMissCount: Int,
             minIntervalMs: Long = OCR_MIN_INTERVAL_MS,
-            maxConsecutiveMisses: Int = OCR_MAX_CONSECUTIVE_MISSES
+            maxConsecutiveMisses: Int = OCR_MAX_CONSECUTIVE_MISSES,
+            capturedOnCurrentWindow: Boolean = false,
+            sameWindowReprobeMs: Long = OCR_SAME_WINDOW_REPROBE_MS
         ): Boolean = AccessibilityCapturePolicy.shouldTriggerOcrFallback(
             sdkInt = sdkInt,
             pkg = pkg,
@@ -912,7 +930,9 @@ class BillAccessibilityService : AccessibilityService() {
             nowMs = nowMs,
             consecutiveMissCount = consecutiveMissCount,
             minIntervalMs = minIntervalMs,
-            maxConsecutiveMisses = maxConsecutiveMisses
+            maxConsecutiveMisses = maxConsecutiveMisses,
+            capturedOnCurrentWindow = capturedOnCurrentWindow,
+            sameWindowReprobeMs = sameWindowReprobeMs
         )
 
         internal fun formatScreenshotErrorStatus(errorCode: Int): String =

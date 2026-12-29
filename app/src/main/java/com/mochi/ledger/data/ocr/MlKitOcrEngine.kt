@@ -17,6 +17,7 @@ object MlKitOcrEngine {
     const val DEFAULT_MAX_DIM = 2048
 
     private val OCR_FINANCE_REPLACEMENTS = listOf(
+        "零钱线充值" to "零钱充值",
         "余颜" to "余额",
         "余频" to "余额",
         "余類" to "余额",
@@ -24,7 +25,12 @@ object MlKitOcrEngine {
         "余領" to "余额",
         "零线" to "零钱",
         "提現" to "提现",
-        "実付" to "实付"
+        "実付" to "实付",
+        "招商銀行" to "招商银行",
+        "银銀行" to "银行",
+        "校圆" to "校园",
+        "枝圆" to "校园",
+        "姜团" to "美团"
     )
 
     /** 修正金融界面高频 OCR 错字（如细体「余额」被误识为「余颜」等） */
@@ -211,9 +217,12 @@ object MlKitOcrEngine {
             recognizer.process(image)
                 .addOnSuccessListener { result ->
                     val nodes = mutableListOf<ScreenTextNode>()
+                    val filterStatusBar = bitmap.height >= 1000 && bitmap.height > bitmap.width
+                    val statusBarBottomPx = (bitmap.height * 0.055f).toInt()
                     for (block in result.textBlocks) {
                         for (line in block.lines) {
                             val box = line.boundingBox ?: continue
+                            if (filterStatusBar && box.bottom <= statusBarBottomPx) continue
                             val raw = normalizeOcrFinanceText(line.text.trim())
                             if (raw.isEmpty()) continue
                             val parts = raw.split(Regex("\\s+")).filter { it.isNotEmpty() }

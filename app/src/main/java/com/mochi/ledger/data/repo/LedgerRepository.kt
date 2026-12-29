@@ -207,10 +207,25 @@ class LedgerRepository(
         // 候选预查窗口：[t - 8天, t + 15分钟]，覆盖所有合并与 7 天退款关联窗口
         val candEntities = txDao.getCandidatesSync(t - 8L * 86_400_000L, t + 900_000L)
         val candIds = candEntities.map { it.id }
-        val srcRows = if (candIds.isNotEmpty()) candIds.chunked(500).flatMap { rawDao.getSourceTypesForTxIds(it) } else emptyList()
-        val srcGroup: Map<Long, Set<SourceType>> = srcRows.groupBy({ it.linkedTxId }, { SourceType.fromName(it.sourceType) })
+        val rawMetaRows = if (candIds.isNotEmpty()) candIds.chunked(500).flatMap { rawDao.getRawMetaForTxIds(it) } else emptyList()
+        val srcGroup: Map<Long, Set<SourceType>> = rawMetaRows.groupBy({ it.linkedTxId }, { SourceType.fromName(it.sourceType) })
             .mapValues { (_, v) -> v.filterNotNull().toSet() }
+        val pkgGroup: Map<Long, Set<String>> = rawMetaRows.groupBy({ it.linkedTxId }, { it.packageName })
+            .mapValues { (_, v) -> v.filter { it.isNotBlank() }.toSet() }
         val candidates = candEntities.map { e -> e.toDomain(srcGroup[e.id] ?: emptySet()) }
+        val bankHintGroup: Map<Long, Channel?> = buildMap {
+            val bankRowsByTx = rawMetaRows
+                .filter { it.sourceType == SourceType.BANK_SMS.name }
+                .groupBy { it.linkedTxId }
+            for (c in candidates) {
+                val bankText = bankRowsByTx[c.id]
+                    ?.joinToString(" ") { "${it.rawTitle} ${it.rawContent}" }
+                    .orEmpty()
+                val hint = DedupEngine.detectBankPlatformHint(bankText)
+                    ?: if (c.channel == Channel.BANK) DedupEngine.detectBankPlatformHint(c.merchant) else null
+                if (hint != null) put(c.id, hint)
+            }
+        }
 
         val refundTotals = txDao.getRefundTotalsByParent().associate { it.parentId to it.total }
         val settings = userPrefs.getSnapshot()
@@ -233,7 +248,9 @@ class LedgerRepository(
             salaryEnabled = settings.paydayEnabled,
             salaryAutoDetect = settings.salaryAutoDetectEnabled,
             salaryKeywords = settings.salaryKeywords,
-            salaryMinCents = settings.salaryMinAmountCents
+            salaryMinCents = settings.salaryMinAmountCents,
+            candidatePackagesByTxId = pkgGroup,
+            candidatePlatformHintsByTxId = bankHintGroup
         )
 
         return when (val r = DedupEngine.evaluate(input, ctx, parser)) {
@@ -529,6 +546,36 @@ class LedgerRepository(
             }
         }
         checkBudgetAlerts()
+    }
+
+    suspend fun deleteTransactionsBatch(txIds: Collection<Long>): Int {
+        val uniqueIds = txIds.distinct()
+        if (uniqueIds.isEmpty()) return 0
+        val idSet = uniqueIds.toSet()
+        val deletedCount = ingestMutex.withLock {
+            db.withTransaction {
+                val now = System.currentTimeMillis()
+                var count = 0
+                for (txId in uniqueIds) {
+                    val cur = txDao.getByIdSync(txId) ?: continue
+                    if (!cur.orderNo.isNullOrBlank()) {
+                        tombDao.insert(ManualOps.tombstoneFor(cur.orderNo, "DELETED", null, now).toEntity())
+                    }
+                    val linkedRefunds = txDao.getRefundsByParentSync(txId)
+                    for (ref in linkedRefunds) {
+                        if (ref.id !in idSet) {
+                            txDao.update(ref.copy(refundOfTxId = null, isPendingRefund = true, status = "PENDING", updatedAt = now))
+                        }
+                    }
+                    rawDao.detachFromTx(txId)
+                    txDao.deleteById(txId)
+                    count++
+                }
+                count
+            }
+        }
+        checkBudgetAlerts()
+        return deletedCount
     }
 
     suspend fun ignoreUnparsed(rawEventId: Long) {

@@ -13,6 +13,19 @@ data class SourceCountRow(
     @ColumnInfo(name = "sourceType") val sourceType: String
 )
 
+data class TxPackageRow(
+    @ColumnInfo(name = "linkedTxId") val linkedTxId: Long,
+    @ColumnInfo(name = "packageName") val packageName: String
+)
+
+data class TxRawMetaRow(
+    @ColumnInfo(name = "linkedTxId") val linkedTxId: Long,
+    @ColumnInfo(name = "sourceType") val sourceType: String,
+    @ColumnInfo(name = "packageName") val packageName: String,
+    @ColumnInfo(name = "rawTitle") val rawTitle: String,
+    @ColumnInfo(name = "rawContent") val rawContent: String
+)
+
 @Dao
 interface TransactionDao {
     @Query("SELECT * FROM transactions WHERE occurred_at >= :startMs AND occurred_at < :endMs ORDER BY occurred_at DESC")
@@ -102,6 +115,12 @@ interface RawEventDao {
 
     @Query("SELECT linked_tx_id AS linkedTxId, source_type AS sourceType FROM raw_events WHERE linked_tx_id IN (:txIds)")
     suspend fun getSourceTypesForTxIds(txIds: List<Long>): List<SourceCountRow>
+
+    @Query("SELECT linked_tx_id AS linkedTxId, package_name AS packageName FROM raw_events WHERE linked_tx_id IN (:txIds)")
+    suspend fun getPackageNamesForTxIds(txIds: List<Long>): List<TxPackageRow>
+
+    @Query("SELECT linked_tx_id AS linkedTxId, source_type AS sourceType, package_name AS packageName, raw_title AS rawTitle, raw_content AS rawContent FROM raw_events WHERE linked_tx_id IN (:txIds)")
+    suspend fun getRawMetaForTxIds(txIds: List<Long>): List<TxRawMetaRow>
 
     @Query("UPDATE raw_events SET decision = :decision, linked_tx_id = :linkedTxId WHERE id = :id")
     suspend fun updateDecision(id: Long, decision: String, linkedTxId: Long?)

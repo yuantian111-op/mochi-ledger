@@ -80,7 +80,7 @@ object AnchoredAmountExtractor {
     )
 
     private val INTERFERENCE_RE = Regex(
-        "(?:交易后余额|卡内余额|账面余额|可取余额|剩余本金|可用余额|账户余额|活期余额|当前余额|余额|剩余额度|可用额度|信用额度|原价|优惠金额|已优惠|优惠|立减|满减|抵扣|已省|节省|省了?|返现|赠送|最高|满)\\s*[:：]?\\s*(?:人民币|RMB|CNY|USD|[¥￥\\$])?\\s*$NUM_BODY\\s*(?:元)?",
+        "(?:交易后余额|卡内余额|账面余额|可取余额|剩余本金|可用余额|账户余额|活期余额|当前余额|余额|剩余额度|可用额度|信用额度|原价|优惠金额|已优惠|优惠券|优惠|最高立减|立减|满减|抵扣|预计可省|已省|节省|省了?|返现|赠送|金币|积分|最高|满)\\s*[:：]?\\s*(?:人民币|RMB|CNY|USD|[¥￥\\$])?\\s*$NUM_BODY\\s*(?:元)?",
         RegexOption.IGNORE_CASE
     )
 
@@ -311,6 +311,7 @@ class NotificationParser(
 
             val merchant = extractMerchant(text, rule.merchantRegex)
                 ?: inferMerchantFromTitle(title)
+                ?: if (internalKeywords.isInternal(text)) inferInternalMerchant(text, pkgForRule) else null
             val payMethod = extractGroup(text, rule.payMethodRegex)?.let { cleanMerchant(it) }
             val orderNo = extractOrderNo(text)
 
@@ -364,6 +365,8 @@ class NotificationParser(
             text.contains("信用卡还款") -> "信用卡还款"
             text.contains("花呗还款") -> "花呗还款"
             text.contains("白条还款") -> "白条还款"
+            text.contains("余额充值") -> "余额充值"
+            text.contains("零钱充值") || text.contains("充值零钱") -> "零钱充值"
             text.contains("零钱提现") -> "零钱提现"
             text.contains("银行卡提现") -> "银行卡提现"
             text.contains("提现") -> if (pkgForRule == "com.tencent.mm") "零钱提现" else "银行卡提现"
@@ -430,37 +433,80 @@ class NotificationParser(
         return if (v.any { it.isDigit() }) v else null
     }
 
+    private fun isNonTxDateContext(text: String, matchStart: Int): Boolean {
+        val lookbackStart = (matchStart - 10).coerceAtLeast(0)
+        val prefix = text.substring(lookbackStart, matchStart)
+        return NON_TX_DATE_SKIP_RE.containsMatchIn(prefix)
+    }
+
+    private fun hasTradeTimeLabelPrefix(text: String, matchStart: Int): Boolean {
+        val lookbackStart = (matchStart - 10).coerceAtLeast(0)
+        val prefix = text.substring(lookbackStart, matchStart)
+        return TRADE_TIME_LABEL_PREFIX_RE.containsMatchIn(prefix)
+    }
+
+    private fun isAcceptableNotifDate(ts: Long, refMs: Long, isLabeled: Boolean, zone: ZoneId): Boolean {
+        if (isLabeled) {
+            val year = Instant.ofEpochMilli(ts).atZone(zone).year
+            val refYear = Instant.ofEpochMilli(refMs).atZone(zone).year
+            return year in 2018..(refYear + 1)
+        }
+        return kotlin.math.abs(ts - refMs) <= MAX_NOTIF_DATE_DRIFT_MS
+    }
+
     private fun extractOccurredAt(text: String, refMs: Long): Long? {
         val zone = ZoneId.of("Asia/Shanghai")
+        val candidates = mutableListOf<Pair<Boolean, Long>>()
+
         // 1) yyyy-MM-dd HH:mm(:ss) 或 yyyy/MM/dd HH:mm(:ss)
-        safeFind("(\\d{4}[-/]\\d{1,2}[-/]\\d{1,2}\\s+\\d{1,2}:\\d{2}(?::\\d{2})?)", text)?.let { mr ->
+        for (mr in safeFindAll("(\\d{4}[-/]\\d{1,2}[-/]\\d{1,2}\\s+\\d{1,2}:\\d{2}(?::\\d{2})?)", text)) {
+            if (isNonTxDateContext(text, mr.range.first)) continue
+            val isLabeled = hasTradeTimeLabelPrefix(text, mr.range.first)
             val raw = mr.groupValues[1].replace('/', '-').replace(Regex("\\s+"), " ").trim()
             val patterns = listOf("yyyy-MM-dd HH:mm:ss", "yyyy-M-d H:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-M-d H:mm")
+            var parsed: Long? = null
             for (p in patterns) {
                 try {
-                    return LocalDateTime.parse(raw, DateTimeFormatter.ofPattern(p)).atZone(zone).toInstant().toEpochMilli()
+                    parsed = LocalDateTime.parse(raw, DateTimeFormatter.ofPattern(p)).atZone(zone).toInstant().toEpochMilli()
+                    break
                 } catch (_: Exception) { }
+            }
+            if (parsed != null && isAcceptableNotifDate(parsed, refMs, isLabeled, zone)) {
+                if (isLabeled) return parsed
+                candidates.add(false to parsed)
             }
         }
         // 2) 中文完整日期：2026年12月27日 14:20(:30)
-        safeFind("(\\d{4})年(\\d{1,2})月(\\d{1,2})日\\s*(\\d{1,2}):(\\d{2})(?::(\\d{2}))?", text)?.let { mr ->
-            return runCatching {
+        for (mr in safeFindAll("(\\d{4})年(\\d{1,2})月(\\d{1,2})日\\s*(\\d{1,2}):(\\d{2})(?::(\\d{2}))?", text)) {
+            if (isNonTxDateContext(text, mr.range.first)) continue
+            val isLabeled = hasTradeTimeLabelPrefix(text, mr.range.first)
+            val parsed = runCatching {
                 val (y, mo, d, h, mi, sec) = mr.destructured
                 LocalDateTime.of(y.toInt(), mo.toInt(), d.toInt(), h.toInt(), mi.toInt(), sec.ifEmpty { "0" }.toInt())
                     .atZone(zone).toInstant().toEpochMilli()
             }.getOrNull()
+            if (parsed != null && isAcceptableNotifDate(parsed, refMs, isLabeled, zone)) {
+                if (isLabeled) return parsed
+                candidates.add(false to parsed)
+            }
         }
-        // 3) 月日时间：12月27日 14:20 或 12-27 14:20
+        // 3) 月日时间：12月27日 14:20 或 12-27 14:20（前加 (?<!\d) 边界防从单号截出假月日）
         val refDate = Instant.ofEpochMilli(refMs).atZone(zone).toLocalDate()
-        safeFind("(\\d{1,2})[月\\-](\\d{1,2})日?\\s*(\\d{1,2}):(\\d{2})(?::(\\d{2}))?", text)?.let { mr ->
-            return runCatching {
+        for (mr in safeFindAll("(?<!\\d)(\\d{1,2})[月\\-](\\d{1,2})日?\\s*(\\d{1,2}):(\\d{2})(?::(\\d{2}))?", text)) {
+            if (isNonTxDateContext(text, mr.range.first)) continue
+            val isLabeled = hasTradeTimeLabelPrefix(text, mr.range.first)
+            val parsed = runCatching {
                 val (mo, d, h, mi, sec) = mr.destructured
                 var date = LocalDate.of(refDate.year, mo.toInt(), d.toInt())
                 if (ChronoUnit.DAYS.between(refDate, date) > 2) date = date.minusYears(1)
                 date.atTime(h.toInt(), mi.toInt(), sec.ifEmpty { "0" }.toInt()).atZone(zone).toInstant().toEpochMilli()
             }.getOrNull()
+            if (parsed != null && isAcceptableNotifDate(parsed, refMs, isLabeled, zone)) {
+                if (isLabeled) return parsed
+                candidates.add(false to parsed)
+            }
         }
-        return null
+        return candidates.firstOrNull()?.second
     }
 
     private fun cleanMerchant(s: String): String? {
@@ -476,7 +522,19 @@ class NotificationParser(
     }
 
     private fun inferMerchantFromTitle(title: String): String? {
-        val t = PaymentNotification.normalizeTitle(title)
+        var t = PaymentNotification.normalizeTitle(title)
+        if (t.isEmpty()) return null
+        var stripped = true
+        while (stripped && t.isNotEmpty()) {
+            stripped = false
+            for (suffix in TITLE_REMINDER_SUFFIXES) {
+                if (t.endsWith(suffix)) {
+                    t = t.removeSuffix(suffix).trim()
+                    stripped = true
+                    break
+                }
+            }
+        }
         if (t.isEmpty() || t in GENERIC_TITLES || t.length > 30) return null
         if (t.contains("支付") || t.contains("通知") || t.contains("凭证") || t.contains("到账")) return null
         return t
@@ -490,7 +548,11 @@ class NotificationParser(
             "金额[:：]?\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)",
             "([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)\\s*元"
         )
+        private const val MAX_NOTIF_DATE_DRIFT_MS = 48L * 3_600_000L
+        private val NON_TX_DATE_SKIP_RE = Regex("有效期|截止|到期|活动|预计")
+        private val TRADE_TIME_LABEL_PREFIX_RE = Regex("(?:交易时间|支付时间|付款时间|转账时间|收款时间|扣款时间|提现时间|申请时间|到账时间|创建时间)[:：\\s]*$")
         private val REFUND_STRONG_WORDS = listOf("退款成功", "已退款", "退款到账", "原路退回", "退款 ¥", "退款￥", "退款金额")
+        private val TITLE_REMINDER_SUFFIXES = listOf("交易提醒", "动账提醒", "交易通知", "消费提醒", "动账通知")
         private val FIELD_LABELS = setOf("支付方式", "付款方式", "交易时间", "支付时间", "金额", "备注", "商户单号", "交易单号", "商户", "收款方")
         val GENERIC_TITLES = setOf("微信支付", "支付宝", "服务通知", "支付凭证", "微信支付凭证", "收款到账", "交易提醒", "扣款通知", "动账通知", "微信", "公众号", "服务号", "异地")
 

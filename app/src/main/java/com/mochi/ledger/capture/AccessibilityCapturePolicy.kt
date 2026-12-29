@@ -15,6 +15,7 @@ import com.mochi.ledger.domain.model.PKG_WECHAT
 object AccessibilityCapturePolicy {
     const val OCR_MIN_INTERVAL_MS = 1_600L
     const val OCR_MAX_CONSECUTIVE_MISSES = 2
+    const val OCR_SAME_WINDOW_REPROBE_MS = 2_200L
     const val DEFAULT_MAX_HAMMING = 4
 
     val EXCLUDED_WINDOW_KEYWORDS = listOf(
@@ -28,7 +29,26 @@ object AccessibilityCapturePolicy {
         "ImagePreview",
         "SettingsUI",
         "ContactInfoUI",
-        "SelectConversationUI"
+        "SelectConversationUI",
+        "AppBrand",
+        "MiniProgram",
+        "TinyApp",
+        "LauncherUI",
+        "Chatting",
+        "Sns",
+        "Finder",
+        "AlipayLogin",
+        "MainTab",
+        "HomeActivity",
+        "Search",
+        "Feed",
+        "Video",
+        "Live",
+        "Mall",
+        "Shop",
+        "Wealth",
+        "Fund",
+        "Stock"
     )
 
     val PAYMENT_WINDOW_KEYWORDS = listOf(
@@ -80,6 +100,44 @@ object AccessibilityCapturePolicy {
         }
     }
 
+    private fun isSystemOrImePackage(pkg: String): Boolean {
+        val p = pkg.trim().lowercase()
+        if (p.isEmpty()) return true
+        if (p == "android" || p == "com.android.systemui" || p.startsWith("com.android.systemui.")) return true
+        return p.contains("inputmethod") ||
+            p.endsWith(".ime") ||
+            p.contains(".ime.") ||
+            p.contains("keyboard") ||
+            p == "com.baidu.input" ||
+            p.startsWith("com.baidu.input_") ||
+            p == "com.tencent.wetype" ||
+            p == "com.sohu.inputmethod.sogou" ||
+            p == "com.google.android.inputmethod.latin"
+    }
+
+    /**
+     * 严格校验当前前台窗口是否归属于 targetPkg，防止用户切屏后尾拍截下其他 App 并错标来源：
+     * 1) 若 activeWindowPkg 非空，必须严格等于 targetPkg；
+     * 2) 若 activeWindowPkg 为空（极少数保护窗场景），过滤系统 UI 与输入法窗口后，
+     *    activeAppWindowPkgs 必须非空、包含 targetPkg 且全部等于 targetPkg。
+     */
+    fun isForegroundStrictlyTarget(
+        targetPkg: String,
+        activeWindowPkg: String?,
+        activeAppWindowPkgs: List<String>
+    ): Boolean {
+        if (targetPkg.isBlank()) return false
+        val active = activeWindowPkg?.trim()
+        if (!active.isNullOrEmpty()) {
+            return active == targetPkg
+        }
+        val appPkgs = activeAppWindowPkgs
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !isSystemOrImePackage(it) }
+        if (appPkgs.isEmpty()) return false
+        return appPkgs.contains(targetPkg) && appPkgs.all { it == targetPkg }
+    }
+
     fun shouldTriggerOcrFallback(
         sdkInt: Int,
         pkg: String?,
@@ -89,15 +147,23 @@ object AccessibilityCapturePolicy {
         nowMs: Long,
         consecutiveMissCount: Int,
         minIntervalMs: Long = OCR_MIN_INTERVAL_MS,
-        maxConsecutiveMisses: Int = OCR_MAX_CONSECUTIVE_MISSES
+        maxConsecutiveMisses: Int = OCR_MAX_CONSECUTIVE_MISSES,
+        capturedOnCurrentWindow: Boolean = false,
+        sameWindowReprobeMs: Long = OCR_SAME_WINDOW_REPROBE_MS
     ): Boolean {
         if (sdkInt < Build.VERSION_CODES.R) return false
         if (!shouldHandlePackage(pkg)) return false
+        if (windowClass.isBlank()) return false
         if (isExcludedNonPaymentWindow(windowClass)) return false
-        if (windowClass.contains("LauncherUI", ignoreCase = true) && a11yNodeCount > 3) return false
-        if (a11yNodeCount > 3 && !isKnownPaymentOrBillWindow(windowClass)) return false
+        val isKnownPayOrBill = isKnownPaymentOrBillWindow(windowClass)
+        if (a11yNodeCount > 3 && !isKnownPayOrBill) return false
         if (lastOcrAtMs > 0L && nowMs - lastOcrAtMs < minIntervalMs) return false
-        if (consecutiveMissCount >= maxConsecutiveMisses) return false
+        if (consecutiveMissCount >= maxConsecutiveMisses || capturedOnCurrentWindow) {
+            val canReprobeSameWindow = isKnownPayOrBill &&
+                lastOcrAtMs > 0L &&
+                nowMs - lastOcrAtMs >= sameWindowReprobeMs
+            if (!canReprobeSameWindow) return false
+        }
         return true
     }
 

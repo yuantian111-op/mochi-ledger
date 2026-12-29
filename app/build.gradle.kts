@@ -22,8 +22,8 @@ android {
         applicationId = "com.mochi.ledger"
         minSdk = 26
         targetSdk = 35
-        versionCode = 19
-        versionName = "0.9.5"
+        versionCode = 25
+        versionName = "0.9.11"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

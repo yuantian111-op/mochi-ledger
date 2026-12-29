@@ -69,8 +69,8 @@ class WechatV090OcrFallbackTest {
             )
         )
 
-        // LauncherUI 仅 3 个及以下节点时允许兜底（防壳节点）
-        assertTrue(
+        // v0.9.7：LauncherUI 已纳入严格排除名单，即便节点数 <= 3 也不允许兜底截屏（防主界面/聊天列表误截屏）
+        assertFalse(
             BillAccessibilityService.shouldTriggerOcrFallback(
                 sdkInt = 36,
                 pkg = PKG_WECHAT,

@@ -346,6 +346,15 @@ class AppViewModel(
             withContext(Dispatchers.Main) { onDone() }
         }
     }
+    fun deleteTransactionsBatch(txIds: Collection<Long>, onDone: (Int) -> Unit = {}) {
+        val ids = txIds.toList()
+        launchSafeIo("deleteTransactionsBatch", "批量删除账单失败，请重试") {
+            val removed = withContext(Dispatchers.IO) {
+                if (ids.isEmpty()) 0 else repo.deleteTransactionsBatch(ids)
+            }
+            withContext(Dispatchers.Main) { onDone(removed) }
+        }
+    }
     fun addManual(amountCents: Long, type: TxType, merchant: String, catId: Long?, occurredAt: Long, note: String) {
         launchSafeIo("addManual", "保存手动记账失败，请重试") {
             repo.addManualTx(amountCents, type, merchant, catId, occurredAt, note)

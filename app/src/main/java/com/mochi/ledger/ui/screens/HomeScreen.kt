@@ -11,6 +11,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.*
@@ -171,6 +172,15 @@ internal fun formatCategoryLearnToast(
         "已修改为「${catName}」"
 }
 
+internal fun toggleTxSelection(selected: Set<Long>, txId: Long): Set<Long> =
+    if (txId in selected) selected - txId else selected + txId
+
+internal fun collectPendingTxIds(txs: List<TxModel>): Set<Long> =
+    txs.asSequence()
+        .filter { it.status == TxStatus.PENDING }
+        .map { it.id }
+        .toSet()
+
 internal fun resolveQuickEntryTimestamp(
     daysAgo: Int,
     nowMs: Long = System.currentTimeMillis(),
@@ -245,9 +255,24 @@ fun HomeScreen(
     var searchQuery by remember { mutableStateOf("") }
     var showAddDialog by remember { mutableStateOf(false) }
     var editCategoryTx by remember { mutableStateOf<TxModel?>(null) }
+    var selectionMode by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var showBatchDeleteConfirm by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         vm.refreshPermissionState(context)
+    }
+
+    LaunchedEffect(state.txs) {
+        val validIds = state.txs.asSequence().map { it.id }.toSet()
+        if (selectedIds.any { it !in validIds }) {
+            selectedIds = selectedIds.intersect(validIds)
+        }
+        if (state.txs.isEmpty() && selectionMode) {
+            selectionMode = false
+            selectedIds = emptySet()
+            showBatchDeleteConfirm = false
+        }
     }
 
     val catMap = remember(state.categories) { state.categories.associateBy { it.id } }
@@ -485,16 +510,42 @@ fun HomeScreen(
                             )
                         }
                     }
-                    Surface(
-                        onClick = onOpenUnparsed,
-                        shape = RoundedCornerShape(12.dp), color = PinkSoft, border = BorderStroke(1.dp, Color(0xFFF9D6DA))
-                    ) {
-                        Text(
-                            "未识别通知 (${state.unparsedCount})",
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                            fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = PinkDeep,
-                            maxLines = 1
-                        )
+                    if (state.unparsedCount > 0) {
+                        Surface(
+                            onClick = onOpenUnparsed,
+                            shape = RoundedCornerShape(12.dp), color = PinkSoft, border = BorderStroke(1.dp, Color(0xFFF9D6DA))
+                        ) {
+                            Text(
+                                "未识别通知 (${state.unparsedCount})",
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = PinkDeep,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    if (state.txs.isNotEmpty()) {
+                        Surface(
+                            onClick = {
+                                if (selectionMode) {
+                                    selectionMode = false
+                                    selectedIds = emptySet()
+                                } else {
+                                    selectionMode = true
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (selectionMode) MintPrimary else Color(0xFFF3F4EF),
+                            border = BorderStroke(1.dp, if (selectionMode) MintPrimary else CardBorder)
+                        ) {
+                            Text(
+                                "批量管理",
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (selectionMode) Color.White else InkSecondary,
+                                maxLines = 1
+                            )
+                        }
                     }
                     Surface(
                         onClick = onOpenAutoSync,
@@ -556,6 +607,96 @@ fun HomeScreen(
                                     .clip(CircleShape)
                                     .clickable { searchQuery = "" }
                             )
+                        }
+                    }
+                }
+            }
+
+            if (selectionMode) {
+                item {
+                    val pendingIdsInView = remember(filteredTxs) { collectPendingTxIds(filteredTxs) }
+                    val hasPendingInView = pendingIdsInView.isNotEmpty()
+                    val quickSelectIds = remember(filteredTxs, pendingIdsInView, hasPendingInView) {
+                        if (hasPendingInView) pendingIdsInView
+                        else filteredTxs.asSequence().map { it.id }.toSet()
+                    }
+                    val quickSelectLabel = if (hasPendingInView) "全选待确认" else "全选当前"
+                    val canDelete = selectedIds.isNotEmpty()
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = Color(0xFFF2F7F5),
+                        border = BorderStroke(1.dp, Color(0xFFD6EAE4)),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "已选 ${selectedIds.size} 笔",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = InkPrimary,
+                                maxLines = 1
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    onClick = {
+                                        if (quickSelectIds.isNotEmpty()) {
+                                            selectedIds = quickSelectIds
+                                        }
+                                    },
+                                    enabled = quickSelectIds.isNotEmpty(),
+                                    shape = RoundedCornerShape(9.dp),
+                                    color = if (quickSelectIds.isNotEmpty()) MintSoft else Color(0xFFECEEEB)
+                                ) {
+                                    Text(
+                                        quickSelectLabel,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (quickSelectIds.isNotEmpty()) MintDeep else InkFaint,
+                                        maxLines = 1
+                                    )
+                                }
+                                Surface(
+                                    onClick = { showBatchDeleteConfirm = true },
+                                    enabled = canDelete,
+                                    shape = RoundedCornerShape(9.dp),
+                                    color = if (canDelete) DangerSoft else Color(0xFFECEEEB)
+                                ) {
+                                    Text(
+                                        "删除所选",
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (canDelete) DangerOver else InkFaint,
+                                        maxLines = 1
+                                    )
+                                }
+                                Surface(
+                                    onClick = {
+                                        selectedIds = emptySet()
+                                        selectionMode = false
+                                    },
+                                    shape = RoundedCornerShape(9.dp),
+                                    color = CardBg,
+                                    border = BorderStroke(1.dp, CardBorder)
+                                ) {
+                                    Text(
+                                        "完成",
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = InkSecondary,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -638,22 +779,31 @@ fun HomeScreen(
                                 if (!isFirst) {
                                     HorizontalDivider(color = Color(0xFFF4F3EE), thickness = 1.dp)
                                 }
-                                TransactionRowItem(
-                                    tx = tx,
-                                    category = tx.categoryId?.let { catMap[it] },
-                                    onClick = { onOpenDetail(tx.id) },
-                                    onChangeCategory = { editCategoryTx = tx },
-                                    onExclude = {
-                                        if (tx.type == TxType.EXCLUDED) vm.restoreIncluded(tx.id) else vm.markExcluded(tx.id)
-                                    }
-                                )
+                                if (selectionMode) {
+                                    BatchSelectableTxRow(
+                                        tx = tx,
+                                        category = tx.categoryId?.let { catMap[it] },
+                                        selected = tx.id in selectedIds,
+                                        onToggle = { selectedIds = toggleTxSelection(selectedIds, tx.id) }
+                                    )
+                                } else {
+                                    TransactionRowItem(
+                                        tx = tx,
+                                        category = tx.categoryId?.let { catMap[it] },
+                                        onClick = { onOpenDetail(tx.id) },
+                                        onChangeCategory = { editCategoryTx = tx },
+                                        onExclude = {
+                                            if (tx.type == TxType.EXCLUDED) vm.restoreIncluded(tx.id) else vm.markExcluded(tx.id)
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
                 }
                 item {
                     Text(
-                        resolveHomeFooterHint(filteredTxs),
+                        if (selectionMode) "点击账单即可切换勾选，点「删除所选」可批量清理" else resolveHomeFooterHint(filteredTxs),
                         fontSize = 10.5.sp,
                         color = InkFaint,
                         modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
@@ -728,6 +878,46 @@ fun HomeScreen(
             },
             onExclude = { vm.markExcluded(tx.id); editCategoryTx = null },
             suggestedCategories = suggestedCategories
+        )
+    }
+
+    if (showBatchDeleteConfirm && selectedIds.isNotEmpty()) {
+        val idsToDelete = selectedIds
+        AlertDialog(
+            onDismissRequest = { showBatchDeleteConfirm = false },
+            containerColor = Color.White,
+            shape = RoundedCornerShape(22.dp),
+            title = {
+                Text("批量删除账单", fontWeight = FontWeight.Bold, fontSize = 17.sp, color = InkPrimary)
+            },
+            text = {
+                Text(
+                    "确定删除选中的 ${idsToDelete.size} 笔账单吗？删除后将自动记录防重复回潮，此操作不可撤销。",
+                    fontSize = 13.5.sp,
+                    color = InkSecondary,
+                    lineHeight = 20.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showBatchDeleteConfirm = false
+                        vm.deleteTransactionsBatch(idsToDelete) { removed ->
+                            Toast.makeText(context, "已删除 $removed 笔账单", Toast.LENGTH_SHORT).show()
+                            selectedIds = emptySet()
+                            selectionMode = false
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = DangerOver)
+                ) {
+                    Text("确认删除", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBatchDeleteConfirm = false }) {
+                    Text("取消", color = InkSecondary)
+                }
+            }
         )
     }
 
@@ -851,4 +1041,115 @@ fun ManualAddDialog(
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消", color = InkSecondary) } }
     )
+}
+
+@Composable
+private fun BatchSelectableTxRow(
+    tx: TxModel,
+    category: CategoryModel?,
+    selected: Boolean,
+    onToggle: () -> Unit
+) {
+    val isExcluded = tx.type == TxType.EXCLUDED
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(if (selected) MintSoft.copy(alpha = 0.45f) else Color.White)
+            .clickable(onClick = onToggle)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(20.dp)
+                .clip(CircleShape)
+                .background(if (selected) MintPrimary else Color.Transparent)
+                .then(
+                    if (selected) Modifier
+                    else Modifier.border(1.5.dp, InkFaint.copy(alpha = 0.7f), CircleShape)
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = "已选中",
+                    tint = Color.White,
+                    modifier = Modifier.size(13.dp)
+                )
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        CategoryBadge(category?.icon ?: "other", category?.color ?: "#3BA99C")
+        Spacer(Modifier.width(11.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = tx.merchant,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (isExcluded) InkSecondary else InkPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(3.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                val isInternalExcluded = isInternalTransferExcluded(tx)
+                val subtitleLabel = if (isExcluded) {
+                    if (isInternalExcluded) {
+                        resolveExcludedDisplayLabel(tx)
+                    } else {
+                        category?.name ?: resolveExcludedDisplayLabel(tx)
+                    }
+                } else {
+                    category?.name ?: "未分类"
+                }
+                Text(
+                    text = listOfNotNull(subtitleLabel, tx.payMethod).joinToString(" · "),
+                    fontSize = 11.sp,
+                    color = InkSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                val badgeText = when {
+                    isExcluded -> resolveExcludedBadgeText(tx)
+                    tx.isRefundOffset -> "退款冲抵"
+                    tx.isPendingRefund -> "待确认退款"
+                    tx.status == TxStatus.PENDING -> "待确认"
+                    else -> null
+                }
+                if (badgeText != null) {
+                    val (bg, fg) = when {
+                        isExcluded && isInternalExcluded -> Color(0xFFEAF3FB) to Color(0xFF2B6CB0)
+                        isExcluded -> Color(0xFFF2F4F7) to InkSecondary
+                        tx.isRefundOffset -> MintSoft to MintDeep
+                        else -> AmberSoft to AmberDeep
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        badgeText,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = fg,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(bg)
+                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        val amtText = when {
+            isExcluded -> MoneyUtils.formatYuan(tx.amountCents)
+            tx.type == TxType.EXPENSE -> "-" + MoneyUtils.formatYuan(tx.amountCents)
+            else -> "+" + MoneyUtils.formatYuan(tx.amountCents)
+        }
+        val amtColor = when {
+            isExcluded -> InkSecondary
+            tx.type == TxType.EXPENSE -> InkPrimary
+            else -> IncomeGreen
+        }
+        Text(amtText, fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = amtColor)
+    }
 }

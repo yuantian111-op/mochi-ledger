@@ -57,7 +57,9 @@ data class DedupContext(
     val salaryEnabled: Boolean = false,
     val salaryAutoDetect: Boolean = true,
     val salaryKeywords: Set<String> = setOf("工资", "薪资", "代发", "薪酬"),
-    val salaryMinCents: Long = 0L
+    val salaryMinCents: Long = 0L,
+    val candidatePackagesByTxId: Map<Long, Set<String>> = emptyMap(),
+    val candidatePlatformHintsByTxId: Map<Long, Channel?> = emptyMap()
 )
 
 sealed class DedupResult {
@@ -69,13 +71,18 @@ sealed class DedupResult {
 
 object DedupEngine {
     private const val L1_WINDOW_MS = 3_000L
-    private const val RT_MERGE_WINDOW_MS = 180_000L
+    private const val RT_MERGE_WINDOW_MS = 300_000L
+    private const val BANK_DUAL_SOURCE_WINDOW_MS = 120_000L
     private const val CSV_MERGE_WINDOW_MS = 600_000L
     private const val REFUND_LOOKBACK_MS = 30L * 24 * 3600 * 1000L
 
     private val GENERIC_MERCHANTS = setOf(
-        "微信支付", "支付宝", "财付通", "商户", "消费", "扣款", "银联", "快捷支付", "银行", "微信交易", "支付宝交易", "银行卡交易"
+        "微信支付", "支付宝", "财付通", "商户", "消费", "扣款", "银联", "快捷支付", "银行", "微信交易", "支付宝交易", "银行卡交易",
+        "掌上生活", "工银e生活", "买单吧", "动卡空间", "云闪付", "网联", "网联清算", "银联商务",
+        "财付通快捷", "支付宝快捷", "第三方", "快捷", "特约商户", "移动支付", "网上支付", "手机银行", "网银"
     )
+    private val BANK_SHORT_CODE_RE = Regex("^\\d{4,12}$")
+    private val CARD_TAIL_RE = Regex("尾号\\s*(\\d{3,6})|[（(](\\d{4})[）)]")
 
     fun evaluate(input: IngestInput, ctx: DedupContext, parser: NotificationParser): DedupResult {
         // 1. 墓碑优先（防删除/合并/忽略后回潮）
@@ -214,10 +221,18 @@ object DedupEngine {
         }
 
         // 6. L2 / L3 统一跨源候选匹配合并
-        val candidates = matchingCandidates(seededTx, input.sourceType, ctx)
+        val candidates = matchingCandidates(seededTx, input.sourceType, input, ctx)
         if (!input.sourceType.isCsv && candidates.size > 1 && isGenericMerchant(seededTx.merchant) &&
             candidates.map { merchantCore(it.merchant) }.distinct().size > 1) {
-            return DedupResult.Unparsed("AMBIGUOUS_SAME_AMOUNT")
+            val exactPlatformMatches = if (input.sourceType == SourceType.BANK_SMS) {
+                val hint = detectBankPlatformHint("${input.rawTitle} ${input.rawContent} ${seededTx.merchant}")
+                if (hint != null) candidates.filter { it.channel == hint } else emptyList()
+            } else {
+                emptyList()
+            }
+            if (exactPlatformMatches.size != 1) {
+                return DedupResult.Unparsed("AMBIGUOUS_SAME_AMOUNT")
+            }
         }
         val matched = candidates.firstOrNull()
         return if (matched != null) {
@@ -345,36 +360,163 @@ object DedupEngine {
         return ctx.salaryKeywords.any { it.isNotBlank() && text.contains(it, ignoreCase = true) }
     }
 
-    private fun matchingCandidates(newTx: TxModel, src: SourceType, ctx: DedupContext): List<TxModel> {
+    fun isPseudoOrderNo(orderNo: String?): Boolean = orderNo?.startsWith("SCR_") == true
+
+    fun detectBankPlatformHint(text: String?): Channel? {
+        if (text.isNullOrBlank()) return null
+        val hasWechat = text.contains("财付通") || text.contains("微信支付") ||
+            text.contains("微信零钱") || text.contains("微信")
+        val hasAlipay = text.contains("支付宝") || text.contains("蚂蚁") ||
+            text.contains("花呗") || text.contains("网商")
+        return when {
+            hasWechat && hasAlipay -> null
+            hasWechat -> Channel.WECHAT
+            hasAlipay -> Channel.ALIPAY
+            else -> null
+        }
+    }
+
+    private fun extractCardTail(payMethod: String?): String? {
+        if (payMethod.isNullOrBlank()) return null
+        val m = CARD_TAIL_RE.find(payMethod) ?: return null
+        return m.groupValues.drop(1).firstOrNull { it.isNotBlank() }
+    }
+
+    private fun bankCardTailsConflict(a: String?, b: String?): Boolean {
+        val ta = extractCardTail(a) ?: return false
+        val tb = extractCardTail(b) ?: return false
+        return ta != tb
+    }
+
+    private fun isBankPlatformExcludedPair(
+        c: TxModel,
+        newTx: TxModel,
+        isBankPlatformPair: Boolean,
+        newIsBank: Boolean
+    ): Boolean {
+        if (!isBankPlatformPair) return false
+        val bankType = if (newIsBank) newTx.type else c.type
+        val platformType = if (newIsBank) c.type else newTx.type
+        return platformType == TxType.EXCLUDED && (bankType == TxType.INCOME || bankType == TxType.EXPENSE)
+    }
+
+    private fun isBankDualSourceCandidate(
+        c: TxModel,
+        newTx: TxModel,
+        src: SourceType,
+        input: IngestInput,
+        ctx: DedupContext,
+        newBankHint: Channel?,
+        timeDiffMs: Long
+    ): Boolean {
+        if (src != SourceType.BANK_SMS) return false
+        if (c.channel != Channel.BANK) return false
+        if (c.mergedSourceTypes != setOf(SourceType.BANK_SMS)) return false
+        if (timeDiffMs > BANK_DUAL_SOURCE_WINDOW_MS) return false
+        if (c.type != newTx.type) return false
+        if (c.isRefundOffset != newTx.isRefundOffset || c.isPendingRefund || newTx.isPendingRefund) return false
+        val candPkgs = ctx.candidatePackagesByTxId[c.id].orEmpty()
+        if (candPkgs.isEmpty() || input.packageName.isBlank() || input.packageName in candPkgs) return false
+        if (bankCardTailsConflict(c.payMethod, newTx.payMethod)) return false
+        val candHint = ctx.candidatePlatformHintsByTxId[c.id] ?: detectBankPlatformHint(c.merchant)
+        if (candHint != null && newBankHint != null && candHint != newBankHint) return false
+        return (c.type == TxType.EXCLUDED && newTx.type == TxType.EXCLUDED) ||
+            merchantCompatible(c.merchant, newTx.merchant)
+    }
+
+    private fun candidatePlatformChannel(c: TxModel): Channel? = when {
+        c.channel == Channel.WECHAT || c.channel == Channel.ALIPAY -> c.channel
+        c.mergedSourceTypes.any { it.mainChannel() == Channel.WECHAT } -> Channel.WECHAT
+        c.mergedSourceTypes.any { it.mainChannel() == Channel.ALIPAY } -> Channel.ALIPAY
+        else -> null
+    }
+
+    private fun matchingCandidates(
+        newTx: TxModel,
+        src: SourceType,
+        input: IngestInput,
+        ctx: DedupContext
+    ): List<TxModel> {
         val window = if (src.isCsv) CSV_MERGE_WINDOW_MS else RT_MERGE_WINDOW_MS
+        val newIsBank = src == SourceType.BANK_SMS
+        val newPlatformCh = newTx.channel.takeIf { it == Channel.WECHAT || it == Channel.ALIPAY }
+        val newBankHint = if (newIsBank) {
+            detectBankPlatformHint("${input.rawTitle} ${input.rawContent} ${newTx.merchant}")
+        } else {
+            null
+        }
+        val newRealOrder = newTx.orderNo?.takeIf { !isPseudoOrderNo(it) }
+
         val list = ctx.candidates.filter { c ->
-            c.id > 0L &&
-                !ctx.matchedTxIdsInBatch.contains(c.id) &&
-                !c.manualLocked &&
-                c.channel != Channel.MANUAL &&
-                src != SourceType.MANUAL &&
-                c.type == newTx.type &&
-                c.amountCents == newTx.amountCents &&
-                !(c.orderNo != null && newTx.orderNo != null && c.orderNo != newTx.orderNo) &&
-                !((src.isCsv || src.isScreen) && c.orderNo != null) &&
-                !(newTx.isRefundOffset && c.refundOfTxId != newTx.refundOfTxId) &&
-                abs(c.occurredAt - newTx.occurredAt) <= (if (c.mergedSourceTypes.any { it.isCsv }) CSV_MERGE_WINDOW_MS else window) &&
-                isSourceComplementary(c, src) &&
-                ((c.type == TxType.EXCLUDED && newTx.type == TxType.EXCLUDED) ||
-                    merchantCompatible(c.merchant, newTx.merchant) ||
-                    (src.isCsv && c.userEdited && c.orderNo == null &&
-                        c.channel == src.mainChannel() &&
-                        abs(c.occurredAt - newTx.occurredAt) <= RT_MERGE_WINDOW_MS))
+            if (c.id <= 0L || ctx.matchedTxIdsInBatch.contains(c.id) || c.manualLocked ||
+                c.channel == Channel.MANUAL || src == SourceType.MANUAL
+            ) return@filter false
+            if (c.amountCents != newTx.amountCents) return@filter false
+            if (newTx.isRefundOffset && c.refundOfTxId != newTx.refundOfTxId) return@filter false
+
+            val cRealOrder = c.orderNo?.takeIf { !isPseudoOrderNo(it) }
+            if (cRealOrder != null && newRealOrder != null && cRealOrder != newRealOrder) return@filter false
+            if ((src.isCsv || src.isScreen) && cRealOrder != null) return@filter false
+
+            val candPlatformCh = candidatePlatformChannel(c)
+            val candIsBank = c.channel == Channel.BANK && candPlatformCh == null
+            val isBankPlatformPair = (newIsBank && candPlatformCh != null) || (candIsBank && newPlatformCh != null)
+
+            val timeDiff = abs(c.occurredAt - newTx.occurredAt)
+            val dualBankMatch = isBankDualSourceCandidate(c, newTx, src, input, ctx, newBankHint, timeDiff)
+            if (!dualBankMatch) {
+                val allowedWindow = if (c.mergedSourceTypes.any { it.isCsv }) CSV_MERGE_WINDOW_MS else window
+                if (timeDiff > allowedWindow) return@filter false
+                if (!isSourceComplementary(c, src, newTx.orderNo)) return@filter false
+
+                val typeCompatible = (c.type == newTx.type) ||
+                    (!c.isRefundOffset && !newTx.isRefundOffset && !c.isPendingRefund && !newTx.isPendingRefund &&
+                        isBankPlatformExcludedPair(c, newTx, isBankPlatformPair, newIsBank))
+                if (!typeCompatible) return@filter false
+
+                if (isBankPlatformPair) {
+                    val bankHint = if (newIsBank) {
+                        newBankHint
+                    } else {
+                        ctx.candidatePlatformHintsByTxId[c.id] ?: detectBankPlatformHint(c.merchant)
+                    }
+                    val platformCh = if (newIsBank) candPlatformCh else newPlatformCh
+                    if (bankHint != null && platformCh != null && bankHint != platformCh) return@filter false
+                } else {
+                    val merchantOk = (c.type == TxType.EXCLUDED && newTx.type == TxType.EXCLUDED) ||
+                        merchantCompatible(c.merchant, newTx.merchant) ||
+                        (src.isCsv && c.userEdited && cRealOrder == null &&
+                            c.channel == src.mainChannel() &&
+                            timeDiff <= RT_MERGE_WINDOW_MS)
+                    if (!merchantOk) return@filter false
+                }
+            }
+            true
         }
         return list.sortedWith(
             compareByDescending<TxModel> { c ->
-                // CSV 优先认领同平台实时记录
+                // 1) CSV 优先认领同平台实时记录
                 src.isCsv && c.channel == src.mainChannel()
+            }.thenByDescending { c ->
+                // 2) 商户兼容优先
+                merchantCompatible(c.merchant, newTx.merchant)
+            }.thenByDescending { c ->
+                // 3) 银行平台提示精确匹配优先
+                val candPlatformCh = candidatePlatformChannel(c)
+                val bankHint = if (newIsBank) {
+                    newBankHint
+                } else if (c.channel == Channel.BANK && candPlatformCh == null) {
+                    ctx.candidatePlatformHintsByTxId[c.id] ?: detectBankPlatformHint(c.merchant)
+                } else {
+                    null
+                }
+                val platformCh = if (newIsBank) candPlatformCh else newPlatformCh
+                bankHint != null && platformCh != null && bankHint == platformCh
             }.thenBy { abs(it.occurredAt - newTx.occurredAt) }
         )
     }
 
-    fun isSourceComplementary(c: TxModel, src: SourceType): Boolean {
+    fun isSourceComplementary(c: TxModel, src: SourceType, newOrderNo: String? = null): Boolean {
         if (src == SourceType.MANUAL || c.channel == Channel.MANUAL) return false
         val already = c.mergedSourceTypes
         return when (src) {
@@ -404,19 +546,33 @@ object DedupEngine {
                 cHasPlatform || cIsBankOnly
             }
             SourceType.SCREEN_WECHAT, SourceType.SCREEN_ALIPAY -> {
-                // 允许补到「同平台实时通知已记且无单号」的记录上，也允许与「纯银行短信」记录双向合并（含提现等内部互转）
+                // 允许补到「同平台实时通知已记且无真实单号」的记录上，也允许与「纯银行短信」记录双向合并（含提现等内部互转），
+                // 以及详情页带真实单号合并到仅挂 SCR_ 伪单号或无单号的同平台记录上
                 val expectedNotif = if (src == SourceType.SCREEN_WECHAT) SourceType.WECHAT_NOTIF else SourceType.ALIPAY_NOTIF
+                val cRealOrder = c.orderNo?.takeIf { !isPseudoOrderNo(it) }
+                val newRealOrder = newOrderNo?.takeIf { !isPseudoOrderNo(it) }
                 val samePlatformNotif = c.channel == src.mainChannel() &&
                     already.contains(expectedNotif) &&
                     !already.any { it.isScreen } &&
-                    c.orderNo == null
+                    cRealOrder == null
                 val bankSmsOnly = c.channel == Channel.BANK &&
                     already.contains(SourceType.BANK_SMS) &&
                     !already.any { it.isScreen }
-                samePlatformNotif || bankSmsOnly
+                val realOrderUpgrade = c.channel == src.mainChannel() &&
+                    newRealOrder != null &&
+                    cRealOrder == null
+                samePlatformNotif || bankSmsOnly || realOrderUpgrade
             }
             SourceType.MANUAL -> false
         }
+    }
+
+    private fun isStrictlyGenericMerchant(m: String?): Boolean {
+        if (m.isNullOrBlank()) return true
+        val c = merchantCore(m)
+        if (c.isEmpty() || BANK_SHORT_CODE_RE.matches(c)) return true
+        return GENERIC_MERCHANTS.any { c.equals(it, ignoreCase = true) } ||
+            c.contains("快捷") || c.contains("特约")
     }
 
     private fun buildMergedTx(target: TxModel, incoming: TxModel, src: SourceType): Pair<TxModel, List<String>> {
@@ -425,9 +581,28 @@ object DedupEngine {
         var merchant = target.merchant
         var payMethod = target.payMethod
         var orderNo = target.orderNo
+        var type = target.type
+        var categoryId = target.categoryId
+        var status = target.status
+        var confidence = target.confidence
+        var isSalary = target.isSalary
 
         // 用户已手改时严格保护 channel / categoryId / type / merchant / note / amountCents，仅补齐缺失的 payMethod / orderNo / mergedSourceTypes
         if (!target.userEdited) {
+            // 跨类型内部互转合并：银行普通收支遇到平台 EXCLUDED 记录时升级为 EXCLUDED，并保留银行卡 payMethod
+            if (target.type != TxType.EXCLUDED && incoming.type == TxType.EXCLUDED) {
+                type = TxType.EXCLUDED
+                categoryId = null
+                status = TxStatus.CONFIRMED
+                confidence = TxConfidence.HIGH
+                isSalary = false
+                filled.add("type")
+                if (!isStrictlyGenericMerchant(incoming.merchant) && merchant != incoming.merchant) {
+                    merchant = incoming.merchant
+                    filled.add("merchant")
+                }
+            }
+
             // 主渠道升级：BANK 记录遇到平台 CSV / 平台通知合并时升级为平台主渠道，保留 payMethod
             if ((target.channel == Channel.BANK || target.channel == Channel.MANUAL) &&
                 (incoming.channel == Channel.WECHAT || incoming.channel == Channel.ALIPAY)
@@ -436,10 +611,15 @@ object DedupEngine {
                 filled.add("channel")
             }
 
-            // 商户名补全：原名为泛称或空，且新名称更具体时更新
+            // 商户名补全：原名为泛称或空时更新；银行记录遇到非泛称平台商户时也优先升级为平台真实商户名（如网商银行/北京三快在线）
             val targetGeneric = isGenericMerchant(target.merchant)
             val incomingBetter = !isGenericMerchant(incoming.merchant)
-            if ((targetGeneric || target.merchant.isBlank()) && incomingBetter && merchant != incoming.merchant) {
+            val platformOverridesBank = target.channel == Channel.BANK &&
+                (incoming.channel == Channel.WECHAT || incoming.channel == Channel.ALIPAY) &&
+                !isStrictlyGenericMerchant(incoming.merchant)
+            if ((((targetGeneric || target.merchant.isBlank()) && incomingBetter) || platformOverridesBank) &&
+                merchant != incoming.merchant
+            ) {
                 merchant = incoming.merchant
                 filled.add("merchant")
             }
@@ -450,13 +630,22 @@ object DedupEngine {
             filled.add("pay_method")
         }
 
-        if (orderNo.isNullOrBlank() && !incoming.orderNo.isNullOrBlank()) {
+        val targetHasRealOrder = !orderNo.isNullOrBlank() && !isPseudoOrderNo(orderNo)
+        val incomingHasRealOrder = !incoming.orderNo.isNullOrBlank() && !isPseudoOrderNo(incoming.orderNo)
+        if ((orderNo.isNullOrBlank() && !incoming.orderNo.isNullOrBlank()) ||
+            (!targetHasRealOrder && incomingHasRealOrder)
+        ) {
             orderNo = incoming.orderNo
             filled.add("order_no")
         }
 
         val mergedSources = target.mergedSourceTypes + src
         return target.copy(
+            type = type,
+            categoryId = categoryId,
+            status = status,
+            confidence = confidence,
+            isSalary = isSalary,
             channel = channel,
             merchant = merchant,
             payMethod = payMethod,
@@ -469,6 +658,7 @@ object DedupEngine {
     fun isGenericMerchant(m: String?): Boolean {
         if (m.isNullOrBlank()) return true
         val c = merchantCore(m)
+        if (c.isEmpty() || BANK_SHORT_CODE_RE.matches(c)) return true
         return GENERIC_MERCHANTS.any { c.equals(it, ignoreCase = true) || c.contains(it) }
     }
 

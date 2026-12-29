@@ -121,13 +121,10 @@ object ClassifyEngine {
             TxType.EXCLUDED -> null
         }
 
-        if (type == TxType.EXPENSE && !isGenericMerchant(merchant)) {
+        if (type == TxType.EXPENSE && !isGenericMerchant(merchant) && !merchant.contains(':') && !merchant.contains('：')) {
             if (dayOfWeek <= 5 && hour in 11..13) {
                 val food = validCats.firstOrNull { it.name == "餐饮" }
                 if (food != null) guessId = food.id
-            } else if ((hour in 7..9 || hour in 17..19) && merchant.isNotBlank()) {
-                val transport = validCats.firstOrNull { it.name == "交通" }
-                if (transport != null) guessId = transport.id
             }
         }
         return ClassifyResult(guessId, "LOW", "PENDING", null)

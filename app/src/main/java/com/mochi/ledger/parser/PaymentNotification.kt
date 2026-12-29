@@ -14,10 +14,17 @@ object PaymentNotification {
     private val titlePrefixRe = Regex("^\\[\\s*\\d+\\s*条\\s*]\\s*")
     private val titleSuffixRe = Regex("\\s*[(\\[（]\\s*\\d+\\s*[)\\]）]$")
     private val chatTitleRejectRe = Regex("聊天群|工作群|班级群|家族群|讨论组|群聊|闲聊|通知群|微信群")
-    private val chatSenderColonRe = Regex("^[^\\n:：]{1,12}[:：]\\s*(?!\\d)")
+    private val chatSenderColonRe = Regex("^([^\\n:：]{1,12})[:：]\\s*(?!\\d)")
+    private val nonChatPrefixRe = Regex("^(?:消费|扣费|扣款|付款|支付|实付|实扣|转账|收款|退款)(?:成功|完成)?\\s+[¥￥]?\\d")
     private val paymentFieldPrefixes = listOf(
         "商户", "收款方", "付款方", "交易对方", "金额", "支付方式", "付款方式",
         "交易时间", "支付时间", "交易单号", "商户单号", "订单号", "备注", "服务商"
+    )
+    private val wechatStructuredBillFields = listOf(
+        "商户", "收款方", "付款方", "支付方式", "付款方式",
+        "交易单号", "商户单号", "订单号",
+        "消费金额", "实付金额", "支付金额", "扣款金额", "收款金额",
+        "微信支付凭证"
     )
 
     // 硬拒绝：无论是否含交易完成词，一律拦截（防验证码/失败交易/撤回消息/明确未完成态）
@@ -144,17 +151,31 @@ object PaymentNotification {
         val hasUnambiguousEvidence = hasUnambiguousCompleted && hasAmount
 
         if (platform) {
-            val titleMatched = titleHints.any { normalizedTitle.contains(it) } || normalizedTitle.startsWith("微信")
-            val contactTransfer = pkg == PKG_WECHAT && contactTransferSignals.any { it in text }
             val trimmedBody = body.trimStart()
             val isChatGroupTitle = chatTitleRejectRe.containsMatchIn(normalizedTitle) || normalizedTitle.endsWith("群")
             val isChatLikeBody = titlePrefixRe.containsMatchIn(trimmedBody) ||
-                (chatSenderColonRe.containsMatchIn(trimmedBody) && paymentFieldPrefixes.none { trimmedBody.startsWith(it) })
-            val wechatMerchantEvidence = pkg == PKG_WECHAT &&
-                hasCompletedEvidence &&
+                (chatSenderColonRe.containsMatchIn(trimmedBody) &&
+                    paymentFieldPrefixes.none { trimmedBody.startsWith(it) } &&
+                    !nonChatPrefixRe.containsMatchIn(trimmedBody))
+
+            if (pkg == PKG_WECHAT && isChatLikeBody) {
+                return InspectionResult(null, CaptureDropReason.REJECT_NOISE, "疑似微信聊天消息")
+            }
+
+            val hasTitlePrefix = titlePrefixRe.containsMatchIn(title.trim())
+            val titleMatched = titleHints.any { normalizedTitle.contains(it) } || normalizedTitle.startsWith("微信")
+            val contactTransfer = pkg == PKG_WECHAT &&
+                contactTransferSignals.any { it in text } &&
                 !isChatGroupTitle &&
                 !isChatLikeBody &&
-                !titlePrefixRe.containsMatchIn(title.trim())
+                !hasTitlePrefix
+            val hasStructuredBillEvidence = wechatStructuredBillFields.any { body.contains(it) } || hasDirected
+            val wechatMerchantEvidence = pkg == PKG_WECHAT &&
+                hasCompletedEvidence &&
+                hasStructuredBillEvidence &&
+                !isChatGroupTitle &&
+                !isChatLikeBody &&
+                !hasTitlePrefix
 
             if (pkg == PKG_WECHAT && !titleMatched && !contactTransfer && !wechatMerchantEvidence) {
                 return InspectionResult(null, CaptureDropReason.TITLE_MISMATCH, "微信标题未命中：$normalizedTitle")
